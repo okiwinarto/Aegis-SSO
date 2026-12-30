@@ -1,6 +1,6 @@
 {
   "name": "sso-oki",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "description": "Self-hosted OIDC / OAuth 2.1 Identity Provider, App Launcher Portal, Admin Console, and AI Integration Kit",
   "scripts": {
@@ -12,6 +12,7 @@
     "test": "vitest run",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
+    "db:migrate:prod": "node scripts/migrate.mjs",
     "db:seed-admin": "tsx scripts/seed-admin.ts"
   },
   "dependencies": {

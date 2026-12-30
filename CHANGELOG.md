@@ -2,6 +2,30 @@
 
 All notable changes to **SSO Oki** are documented in this file using [Semantic Versioning](https://semver.org/).
 
+## [1.0.0] - 2026-12-30
+
+### Added
+- **OIDC / OAuth 2.1 Identity Provider (`src/lib/auth/index.ts`, `src/app/.well-known/*`, `src/app/api/auth/[...all]/route.ts`)**: Full Better Auth 1.7 + `@better-auth/oauth-provider` + `jwt` + `@better-auth/passkey` setup with Authorization Code + PKCE `S256`, JWKS discovery, custom claims (`sso_user_type`, `app_role`, `groups`), optional RFC 7662 introspection, and back-channel logout fan-out.
+- **Mandatory TOTP 2FA Gate & Auth Flows (`src/lib/auth/mfa-gate.ts`, `src/app/login/*`, `src/app/setup-mfa`, `src/app/accept-invite`, `src/app/forgot-password`, `src/app/reset-password`)**: Enforced TOTP enrollment before portal/OAuth2 access, 10 single-use backup codes, passkey UV verification, email OTP/magic-link, password reset, and optional invite-only Google backup login.
+- **Transactional Mailer, Atomic Invites & Super Admin Seed (`src/lib/mail/mailer.ts`, `src/lib/invites/service.ts`, `src/app/api/invites/accept/route.ts`, `scripts/seed-admin.ts`)**: SMTP/Resend email delivery, single-use invite activation with 12–128 char passwords, DB-backed rate limiting, and idempotent `db:seed-admin` CLI.
+- **App Launcher Portal & Account Security (`src/app/portal`, `src/app/launch/[slug]`, `src/app/settings/security`, `src/app/api/account/*`)**: Assigned-app directory with audience isolation, SSO handoff screen, active session revocation, sign-out-all, backup code regeneration, and 2FA rotation while preserving MFA state on password change.
+- **Admin Console (`src/app/admin/*`, `src/app/api/admin/*`)**: Full management UI and APIs for users, invites, groups, apps/OIDC clients (one-time secret modal + rotation), per-app role matrix, and searchable redacted audit logs.
+- **AI Integration Kit (`src/lib/integration/kit-generator.ts`, `src/app/admin/apps/[id]/integration`)**: Ready-to-use `.env` templates, PKCE S256 snippets, optional introspection/logout code, and AI prompts for Laravel, Next.js/Node.js, and Golang.
+- **Dual Deployment Packaging (`Dockerfile`, `docker-compose.yml`, `docker/entrypoint.sh`, `scripts/migrate.mjs`, `.dockerignore`)**: Multi-stage non-root `node:22-alpine` Docker image with automatic zero-devDependency PostgreSQL migrations, `/api/health` Docker `HEALTHCHECK`, `postgres:17-alpine` + optional `--profile dev` `axllent/mailpit` Compose stack, and `npm run db:migrate:prod` script for runtime-only Hostinger Node.js deployments.
+- **End-to-End & Unit Test Suite (`tests/*`)**: Automated coverage across env validation, Drizzle schema, invite lifecycle, MFA gate, OIDC claims/revocation, access policy, portal launch, admin APIs, AI integration kits, audit log redaction, and full OIDC E2E flows.
+
+### Changed
+- Bumped package version from `0.1.0` to `1.0.0` in `package.json`.
+- Gated `output: "standalone"` in `next.config.ts` behind `NEXT_OUTPUT_STANDALONE=true` so Docker builds emit standalone bundles while Hostinger Managed Node.js `npm run build && npm start` runs with zero warnings.
+- Expanded `.env.example` with complete safe placeholders for runtime, mail, OAuth, WebAuthn, seed admin, and Docker Compose variables.
+- Updated `README.md` with complete architecture, local dev, VPS Docker, Hostinger Node.js, reverse-proxy `X-Forwarded-For` overwrite warning, client integration, and security/rotation documentation.
+
+### Security
+- Hardened Docker build context with `.dockerignore` excluding `.env*`, `.git`, `.superpowers`, keys/certificates, and test artifacts.
+- Enforced zero hardcoded production passwords in `docker-compose.yml` (`${VAR:?}` required secrets), non-root `nextjs` container user, and loopback-only bindings for `app` and `mailpit`.
+- Hardened app URI validation against SSRF/non-HTTPS endpoints, added `super_admin` PostgreSQL advisory lock protections, enforced strict RBAC across SSO/admin endpoints, ensured atomic grant/token revocation, and redacted sensitive audit log metadata.
+- Confirmed zero exposed secrets in `NEXT_PUBLIC_*` or compiled `.next/static` assets (only Better Auth's client env accessor key name `"BETTER_AUTH_SECRET"` and a prompt warning about `NEXT_PUBLIC_*`, zero secret values) and 0 high/critical vulnerabilities in `npm audit --omit=dev` (4 moderate advisories reported in `drizzle-kit`'s `@esbuild-kit/esm-loader` -> `esbuild <=0.24.2`, dev-only tooling whose auto-fix is a breaking downgrade to `drizzle-kit@0.18.1`).
+
 ## [0.1.0] - 2026-12-30
 
 ### Added
