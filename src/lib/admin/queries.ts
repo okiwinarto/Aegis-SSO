@@ -1,8 +1,10 @@
-import { and, asc, desc, eq, gt, inArray, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, lte, ne, or, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import { db } from "@/db";
 import {
   appGroupAssignments,
   appUserAssignments,
+  auditLogs,
   groupMembers,
   groups,
   portalApps,
@@ -12,6 +14,7 @@ import {
   type AppAudience,
   type AppMode,
   type AppStatus,
+  type AuditOutcome,
   type GroupType,
   type PresetAppRole,
   type SystemRole,
@@ -602,4 +605,205 @@ export async function listActiveAppOptions(): Promise<AdminAppOption[]> {
     .from(portalApps)
     .where(ne(portalApps.status, "archived"))
     .orderBy(asc(portalApps.sortOrder), asc(portalApps.name));
+}
+
+export interface AuditLogEntry {
+  id: string;
+  eventType: string;
+  outcome: AuditOutcome;
+  actorUserId: string | null;
+  actorEmail: string | null;
+  actorName: string | null;
+  targetUserId: string | null;
+  targetEmail: string | null;
+  targetName: string | null;
+  appId: string | null;
+  appName: string | null;
+  appSlug: string | null;
+  ipAddress: string | null;
+  userAgent: string | null;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface AuditLogsPagination {
+  page: number;
+  limit: number;
+  total: number;
+  totalPages: number;
+}
+
+export interface AuditLogsResponse {
+  items: AuditLogEntry[];
+  pagination: AuditLogsPagination;
+}
+
+export interface AuditLogFilters {
+  eventType?: string;
+  outcome?: AuditOutcome;
+  q?: string;
+  appId?: string;
+  from?: Date;
+  to?: Date;
+  page?: number;
+  limit?: number;
+}
+
+export const MAX_AUDIT_LOG_LIMIT = 100;
+export const DEFAULT_AUDIT_LOG_LIMIT = 25;
+
+const SENSITIVE_METADATA_KEY_RE =
+  /^(?:.*(?:secret|password|private_?key|api_?key|backup_?code|authorization|cookie|token_?hash|raw_?token|access_?token|refresh_?token|id_?token|logout_?token|otp_?code|totp_?(?:secret|code))|token|totp)$/i;
+
+function sanitizeMetadataValue(value: unknown, depth: number): unknown {
+  if (depth > 6 || value === null || value === undefined) {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeMetadataValue(item, depth + 1));
+  }
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = SENSITIVE_METADATA_KEY_RE.test(k)
+        ? "[REDACTED]"
+        : sanitizeMetadataValue(v, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
+
+export function redactAuditMetadata(
+  metadata: Record<string, unknown> | null | undefined,
+): Record<string, unknown> {
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) {
+    return {};
+  }
+  return sanitizeMetadataValue(metadata, 0) as Record<string, unknown>;
+}
+
+export async function listAuditLogs(
+  filters: AuditLogFilters = {},
+): Promise<AuditLogsResponse> {
+  const actorUser = alias(user, "actor_user");
+  const targetUser = alias(user, "target_user");
+
+  const page = Math.max(1, Math.trunc(filters.page ?? 1));
+  const limit = Math.min(
+    MAX_AUDIT_LOG_LIMIT,
+    Math.max(1, Math.trunc(filters.limit ?? DEFAULT_AUDIT_LOG_LIMIT)),
+  );
+  const offset = (page - 1) * limit;
+
+  const conditions = [];
+  if (filters.eventType) {
+    conditions.push(eq(auditLogs.eventType, filters.eventType));
+  }
+  if (filters.outcome) {
+    conditions.push(eq(auditLogs.outcome, filters.outcome));
+  }
+  if (filters.appId) {
+    conditions.push(eq(auditLogs.appId, filters.appId));
+  }
+  if (filters.from) {
+    conditions.push(gte(auditLogs.createdAt, filters.from));
+  }
+  if (filters.to) {
+    conditions.push(lte(auditLogs.createdAt, filters.to));
+  }
+  const trimmedQ = filters.q?.trim();
+  if (trimmedQ) {
+    const pattern = `%${escapeLikePattern(trimmedQ)}%`;
+    conditions.push(
+      or(
+        sql`${actorUser.email} ILIKE ${pattern} ESCAPE '\\'`,
+        sql`${actorUser.name} ILIKE ${pattern} ESCAPE '\\'`,
+        sql`${targetUser.email} ILIKE ${pattern} ESCAPE '\\'`,
+        sql`${targetUser.name} ILIKE ${pattern} ESCAPE '\\'`,
+        sql`${portalApps.name} ILIKE ${pattern} ESCAPE '\\'`,
+      ),
+    );
+  }
+
+  const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
+
+  const [[countRow], rows] = await Promise.all([
+    db
+      .select({ total: sql<number>`count(*)::int` })
+      .from(auditLogs)
+      .leftJoin(actorUser, eq(auditLogs.actorUserId, actorUser.id))
+      .leftJoin(targetUser, eq(auditLogs.targetUserId, targetUser.id))
+      .leftJoin(portalApps, eq(auditLogs.appId, portalApps.id))
+      .where(whereClause),
+    db
+      .select({
+        id: auditLogs.id,
+        eventType: auditLogs.eventType,
+        outcome: auditLogs.outcome,
+        actorUserId: auditLogs.actorUserId,
+        actorEmail: actorUser.email,
+        actorName: actorUser.name,
+        targetUserId: auditLogs.targetUserId,
+        targetEmail: targetUser.email,
+        targetName: targetUser.name,
+        appId: auditLogs.appId,
+        appName: portalApps.name,
+        appSlug: portalApps.slug,
+        ipAddress: auditLogs.ipAddress,
+        userAgent: auditLogs.userAgent,
+        metadata: auditLogs.metadata,
+        createdAt: auditLogs.createdAt,
+      })
+      .from(auditLogs)
+      .leftJoin(actorUser, eq(auditLogs.actorUserId, actorUser.id))
+      .leftJoin(targetUser, eq(auditLogs.targetUserId, targetUser.id))
+      .leftJoin(portalApps, eq(auditLogs.appId, portalApps.id))
+      .where(whereClause)
+      .orderBy(desc(auditLogs.createdAt), desc(auditLogs.id))
+      .limit(limit)
+      .offset(offset),
+  ]);
+
+  const total = Number(countRow?.total ?? 0);
+  const totalPages = total === 0 ? 0 : Math.ceil(total / limit);
+
+  return {
+    items: rows.map((row) => ({
+      id: row.id,
+      eventType: row.eventType,
+      outcome: row.outcome,
+      actorUserId: row.actorUserId,
+      actorEmail: row.actorEmail ?? null,
+      actorName: row.actorName ?? null,
+      targetUserId: row.targetUserId,
+      targetEmail: row.targetEmail ?? null,
+      targetName: row.targetName ?? null,
+      appId: row.appId,
+      appName: row.appName ?? null,
+      appSlug: row.appSlug ?? null,
+      ipAddress: row.ipAddress,
+      userAgent: row.userAgent,
+      metadata: redactAuditMetadata(row.metadata),
+      createdAt:
+        row.createdAt instanceof Date
+          ? row.createdAt.toISOString()
+          : new Date(row.createdAt).toISOString(),
+    })),
+    pagination: {
+      page,
+      limit,
+      total,
+      totalPages,
+    },
+  };
+}
+
+export async function listAuditEventTypes(): Promise<string[]> {
+  const rows = await db
+    .selectDistinct({ eventType: auditLogs.eventType })
+    .from(auditLogs)
+    .orderBy(asc(auditLogs.eventType))
+    .limit(200);
+  return rows.map((row) => row.eventType);
 }
