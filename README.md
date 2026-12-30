@@ -252,7 +252,7 @@ Verify the live deployment at `https://sso.yourdomain.com/api/health`. Confirm w
 
 ## Connecting Client Apps
 
-> **Panduan lengkap untuk tim pengembang (Bahasa Indonesia):** lihat [docs/INTEGRATION_GUIDE.md](docs/INTEGRATION_GUIDE.md) untuk panduan menyeluruh mulai dari pendaftaran aplikasi, bridging akun lama (`email` → `sso_sub`), contoh kode siap pakai (Laravel, Next.js/Node.js, Golang, dan stack lain), Back-Channel Logout, rollout bertahap, QA checklist, hingga troubleshooting.
+> **Panduan lengkap untuk tim pengembang (Bahasa Indonesia):** lihat [docs/INTEGRATION_GUIDE.md](docs/INTEGRATION_GUIDE.md) atau versi siap cetak/bagikan **[docs/AEGIS_INTEGRATION_GUIDE.pdf](docs/AEGIS_INTEGRATION_GUIDE.pdf)** untuk panduan menyeluruh mulai dari pendaftaran aplikasi, bridging akun lama (`email` → `sso_sub`), contoh kode siap pakai (Laravel, Next.js/Node.js, Golang, dan stack lain), Back-Channel Logout, rollout bertahap, QA checklist, hingga troubleshooting.
 
 1. Create an application under **Admin → Apps** (`/admin/apps`), configure audience (`internal_only` vs `external_allowed`), available roles, redirect URIs, post-logout URIs, and optional back-channel logout URI.
 2. Save the generated `client_secret` from the one-time modal into the client app's server-side environment (never commit it or expose it to browsers).

@@ -5,7 +5,7 @@ All notable changes to **Aegis** (formerly **SSO Oki**) are documented in this f
 ## [1.2.1] - 2026-12-30
 
 ### Added
-- **Team Integration Guide (`docs/INTEGRATION_GUIDE.md`)**: Comprehensive Indonesian step-by-step handbook covering OIDC architecture (Mermaid sequence diagram), official endpoints & claim contracts, Admin registration, legacy `email -> sso_sub` account linking, AI Integration Kit workflow, complete Laravel / Next.js / Golang / generic OIDC examples, Back-Channel Logout & RFC 7662 Introspection specs, phased rollout plan, QA checklist, and troubleshooting.
+- **Team Integration Guide (`docs/INTEGRATION_GUIDE.md`, `docs/AEGIS_INTEGRATION_GUIDE.pdf`)**: Comprehensive Indonesian step-by-step handbook (Markdown + print-ready 16-page A4 PDF with custom vector OIDC sequence diagram) covering OIDC architecture, official endpoints & claim contracts, Admin registration, legacy `email -> sso_sub` account linking, AI Integration Kit workflow, complete Laravel / Next.js / Golang / generic OIDC examples, Back-Channel Logout & RFC 7662 Introspection specs, phased rollout plan, QA checklist, and troubleshooting.
 
 ### Changed
 - Linked [docs/INTEGRATION_GUIDE.md](docs/INTEGRATION_GUIDE.md) directly from `README.md`.
