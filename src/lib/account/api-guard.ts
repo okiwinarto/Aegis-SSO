@@ -25,7 +25,7 @@ export function noStoreJson(
   return response;
 }
 
-export function verifySameOrigin(request: NextRequest): NextResponse | null {
+export function verifySameOrigin(request: Request): NextResponse | null {
   let expectedOrigin: string;
   try {
     expectedOrigin = new URL(getEnv().APP_URL).origin;
@@ -58,7 +58,7 @@ export async function requireAuthenticatedSession(request: NextRequest) {
 }
 
 export async function readJsonBody(
-  request: NextRequest,
+  request: Request,
   maxBytes = DEFAULT_MAX_BODY_BYTES,
 ): Promise<
   | { ok: true; data: unknown }
