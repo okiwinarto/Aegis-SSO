@@ -653,11 +653,14 @@ export const MAX_AUDIT_LOG_LIMIT = 100;
 export const DEFAULT_AUDIT_LOG_LIMIT = 25;
 
 const SENSITIVE_METADATA_KEY_RE =
-  /^(?:.*(?:secret|password|private_?key|api_?key|backup_?code|authorization|cookie|token_?hash|raw_?token|access_?token|refresh_?token|id_?token|logout_?token|otp_?code|totp_?(?:secret|code))|token|totp)$/i;
+  /^(?:.*(?:secret|password|private[_-]?key|api[_-]?key|backup[_-]?code|authorization|bearer|cookie|token[_-]?hash|(?:raw|access|refresh|id|logout|session|invite|reset|verification|csrf)[_-]?token|otp[_-]?code|totp[_-]?(?:secret|code))|token|totp)$/i;
 
 function sanitizeMetadataValue(value: unknown, depth: number): unknown {
-  if (depth > 6 || value === null || value === undefined) {
+  if (value === null || value === undefined) {
     return value;
+  }
+  if (depth > 6) {
+    return typeof value === "object" ? "[TRUNCATED]" : value;
   }
   if (Array.isArray(value)) {
     return value.map((item) => sanitizeMetadataValue(item, depth + 1));

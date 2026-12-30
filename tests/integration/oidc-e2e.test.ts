@@ -986,6 +986,7 @@ vi.mock("@/db", async () => {
 });
 
 import { GET as getAuditLogsRoute } from "@/app/api/admin/audit-logs/route";
+import { redactAuditMetadata } from "@/lib/admin/queries";
 import { PolicyError } from "@/lib/access/policy";
 import { listPortalAppsForUser, recordSessionAppGrant } from "@/lib/access/service";
 import { writeAuditLog } from "@/lib/audit";
@@ -1416,7 +1417,7 @@ describe("GET /api/admin/audit-logs", () => {
       },
     });
 
-    // LIKE wildcard % must be escaped so q=% returns 0 rows
+    // LIKE wildcards % and _ must be escaped so q=% and q=_ return 0 rows
     mockGetVerifiedSession.mockResolvedValueOnce(
       makeAdminSession({ systemRole: "admin" }),
     );
@@ -1426,6 +1427,127 @@ describe("GET /api/admin/audit-logs", () => {
     const wildcardBody = await wildcardRes.json();
     expect(wildcardBody.items).toHaveLength(0);
     expect(wildcardBody.pagination.total).toBe(0);
+
+    mockGetVerifiedSession.mockResolvedValueOnce(
+      makeAdminSession({ systemRole: "admin" }),
+    );
+    const underscoreRes = await getAuditLogsRoute(
+      new NextRequest(`${APP_URL}/api/admin/audit-logs?q=${encodeURIComponent("_")}`),
+    );
+    const underscoreBody = await underscoreRes.json();
+    expect(underscoreBody.items).toHaveLength(0);
+    expect(underscoreBody.pagination.total).toBe(0);
+
+    // Positive case-insensitive q matching against actorEmail, targetEmail, and appName
+    mockGetVerifiedSession.mockResolvedValueOnce(
+      makeAdminSession({ systemRole: "admin" }),
+    );
+    const actorEmailRes = await getAuditLogsRoute(
+      new NextRequest(
+        `${APP_URL}/api/admin/audit-logs?q=${encodeURIComponent("ADMIN@TEAM.ID")}`,
+      ),
+    );
+    const actorEmailBody = await actorEmailRes.json();
+    expect(actorEmailBody.items.map((row: { id: string }) => row.id)).toEqual([
+      "log-2",
+      "log-1",
+    ]);
+
+    mockGetVerifiedSession.mockResolvedValueOnce(
+      makeAdminSession({ systemRole: "admin" }),
+    );
+    const targetEmailRes = await getAuditLogsRoute(
+      new NextRequest(
+        `${APP_URL}/api/admin/audit-logs?q=${encodeURIComponent("STAFF@TEAM.ID")}`,
+      ),
+    );
+    const targetEmailBody = await targetEmailRes.json();
+    expect(targetEmailBody.items.map((row: { id: string }) => row.id)).toEqual([
+      "log-3",
+      "log-2",
+      "log-1",
+    ]);
+
+    mockGetVerifiedSession.mockResolvedValueOnce(
+      makeAdminSession({ systemRole: "admin" }),
+    );
+    const appNameRes = await getAuditLogsRoute(
+      new NextRequest(
+        `${APP_URL}/api/admin/audit-logs?q=${encodeURIComponent("ANALITIK risiko")}`,
+      ),
+    );
+    const appNameBody = await appNameRes.json();
+    expect(appNameBody.items.map((row: { id: string }) => row.id)).toEqual([
+      "log-3",
+    ]);
+
+    // redactAuditMetadata redacts expanded sensitive keys while sparing counters
+    // and truncates objects/arrays nested deeper than 6 levels
+    expect(
+      redactAuditMetadata({
+        revokedTokens: 3,
+        tokenCount: 5,
+        sessionToken: "sess-val",
+        session_token: "sess-snake",
+        invite_token: "inv-snake",
+        inviteToken: "inv-camel",
+        reset_token: "rst-snake",
+        resetToken: "rst-camel",
+        verification_token: "ver-snake",
+        verificationToken: "ver-camel",
+        csrf_token: "csrf-snake",
+        csrfToken: "csrf-camel",
+        bearer: "Bearer abc",
+        "api-key": "k-1",
+        "x-api-key": "k-2",
+        l1: {
+          l2: {
+            l3: {
+              l4: {
+                l5: {
+                  l6: {
+                    secret: "at-depth-7-key-redacted",
+                    deepObj: { secret: "must-truncate" },
+                    deepArr: [{ secret: "must-truncate-arr" }],
+                  },
+                },
+              },
+            },
+          },
+        },
+      }),
+    ).toEqual({
+      revokedTokens: 3,
+      tokenCount: 5,
+      sessionToken: "[REDACTED]",
+      session_token: "[REDACTED]",
+      invite_token: "[REDACTED]",
+      inviteToken: "[REDACTED]",
+      reset_token: "[REDACTED]",
+      resetToken: "[REDACTED]",
+      verification_token: "[REDACTED]",
+      verificationToken: "[REDACTED]",
+      csrf_token: "[REDACTED]",
+      csrfToken: "[REDACTED]",
+      bearer: "[REDACTED]",
+      "api-key": "[REDACTED]",
+      "x-api-key": "[REDACTED]",
+      l1: {
+        l2: {
+          l3: {
+            l4: {
+              l5: {
+                l6: {
+                  secret: "[REDACTED]",
+                  deepObj: "[TRUNCATED]",
+                  deepArr: "[TRUNCATED]",
+                },
+              },
+            },
+          },
+        },
+      },
+    });
 
     // Date range in Asia/Jakarta: log-2 is 2026-12-21 01:00 WIB (2026-12-20T18:00Z)
     mockGetVerifiedSession.mockResolvedValueOnce(
