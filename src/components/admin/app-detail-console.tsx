@@ -71,6 +71,9 @@ export function AppDetailConsole({
   const isSuperAdmin = actorSystemRole === "super_admin";
   const isSso = initialApp.mode === "sso";
   const canArchive = isSuperAdmin || !isSso;
+  const canChangeStatus =
+    isSuperAdmin || !isSso || initialApp.status !== "archived";
+  const canEditRoles = isSuperAdmin || !isSso;
 
   const [name, setName] = useState(initialApp.name);
   const [description, setDescription] = useState(initialApp.description ?? "");
@@ -139,11 +142,14 @@ export function AppDetailConsole({
         accentColor: accentColor.trim(),
         launchUrl: launchUrl.trim(),
         sortOrder: Number.isNaN(parsedSort) ? 0 : parsedSort,
-        availableRoles: parseRolesCsv(rolesText),
-        defaultRole: defaultRole.trim(),
       };
 
-      if (status !== "archived" || canArchive) {
+      if (canEditRoles) {
+        payload.availableRoles = parseRolesCsv(rolesText);
+        payload.defaultRole = defaultRole.trim();
+      }
+
+      if (canChangeStatus && (status !== "archived" || canArchive)) {
         payload.status = status;
       }
 
@@ -318,12 +324,13 @@ export function AppDetailConsole({
               <select
                 id="app-status"
                 value={status}
+                disabled={!canChangeStatus}
                 onChange={(e) =>
                   setStatus(
                     e.target.value as "active" | "maintenance" | "archived",
                   )
                 }
-                className="sso-input text-sm"
+                className="sso-input text-sm disabled:opacity-70"
               >
                 <option value="active">Aktif</option>
                 <option value="maintenance">Pemeliharaan</option>
@@ -331,6 +338,12 @@ export function AppDetailConsole({
                   <option value="archived">Diarsipkan</option>
                 ) : null}
               </select>
+              {!canChangeStatus ? (
+                <p className="text-[11px] text-[var(--ink-subtle)]">
+                  Mengaktifkan kembali aplikasi SSO yang diarsipkan hanya dapat
+                  dilakukan oleh Super Admin.
+                </p>
+              ) : null}
             </div>
           </div>
 
@@ -474,13 +487,15 @@ export function AppDetailConsole({
               <input
                 id="app-roles"
                 required
+                disabled={!canEditRoles}
                 value={rolesText}
                 onChange={(e) => setRolesText(e.target.value)}
-                className="sso-input font-mono text-sm"
+                className="sso-input font-mono text-sm disabled:opacity-70"
               />
               <p className="text-[11px] text-[var(--ink-subtle)]">
-                Peran yang masih digunakan oleh pengguna/grup aktif tidak dapat
-                dihapus (ditolak 409).
+                {canEditRoles
+                  ? "Peran yang masih digunakan oleh pengguna/grup aktif tidak dapat dihapus (ditolak 409)."
+                  : "Daftar peran aplikasi SSO hanya dapat diubah oleh Super Admin."}
               </p>
             </div>
             <div className="space-y-1.5">
@@ -493,9 +508,10 @@ export function AppDetailConsole({
               <input
                 id="app-default-role"
                 required
+                disabled={!canEditRoles}
                 value={defaultRole}
                 onChange={(e) => setDefaultRole(e.target.value)}
-                className="sso-input font-mono text-sm"
+                className="sso-input font-mono text-sm disabled:opacity-70"
               />
             </div>
           </div>

@@ -206,6 +206,59 @@ describe("revokeUserAppAccess", () => {
       }),
     );
   });
+
+  it("uses preCapturedSessionIds for Back-Channel Logout sid when session_app_grants was already deleted atomically", async () => {
+    const tx = {
+      delete: vi.fn(() => ({
+        where: vi.fn().mockReturnValue({
+          returning: vi.fn().mockResolvedValue([]),
+        }),
+      })),
+    };
+
+    const fakeDb = {
+      select: vi.fn().mockReturnValueOnce(
+        makeSelectChain([
+          {
+            appId: "app-a",
+            oauthClientId: "client-a",
+            backchannelLogoutUri: "https://app-a.example.com/logout",
+          },
+        ]),
+      ),
+      transaction: vi.fn(async (fn: (t: typeof tx) => Promise<unknown>) =>
+        fn(tx),
+      ),
+    };
+
+    const signLogoutToken = vi.fn().mockResolvedValue("signed.logout.jwt");
+    const fetchImpl = vi.fn().mockResolvedValue(new Response(null, { status: 200 }));
+    const writeAuditLog = vi.fn().mockResolvedValue(undefined);
+
+    await revokeUserAppAccess(
+      {
+        userId: "u-1",
+        appId: "app-a",
+        actorUserId: "admin-1",
+        reason: "app_archived",
+        preCapturedSessionIds: ["sess-a", "sess-b", "sess-a"],
+      },
+      {
+        db: fakeDb as never,
+        writeAuditLog,
+        fetchImpl,
+        signLogoutToken,
+        issuer: "https://sso.example.com",
+      },
+    );
+
+    expect(fakeDb.select).toHaveBeenCalledTimes(1);
+    expect(signLogoutToken).toHaveBeenCalledTimes(2);
+    expect(signLogoutToken.mock.calls.map((call) => call[0].sid).sort()).toEqual([
+      "sess-a",
+      "sess-b",
+    ]);
+  });
 });
 
 describe("revokeUserCompletely (post-TTL & Review Focus #1)", () => {

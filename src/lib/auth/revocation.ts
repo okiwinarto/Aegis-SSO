@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { isIPv4, isIPv6 } from "node:net";
 import { parseEnvelope, symmetricDecrypt } from "better-auth/crypto";
 import { and, desc, eq } from "drizzle-orm";
 import { SignJWT, importJWK, type JWK } from "jose";
@@ -138,14 +139,190 @@ interface ResolvedSigningKey {
   key: CryptoKey | Uint8Array;
 }
 
-function assertSafeBackchannelUrl(rawUrl: string): string {
-  const parsed = new URL(rawUrl);
-  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-    throw new Error("backchannel_logout_uri must use http or https");
+function resolveNodeEnv(explicit?: string): string {
+  if (explicit) {
+    return explicit;
   }
+  try {
+    return getEnv().NODE_ENV;
+  } catch {
+    return process.env.NODE_ENV ?? "production";
+  }
+}
+
+function parseIpv4Octets(ip: string): [number, number, number, number] | null {
+  if (!isIPv4(ip)) {
+    return null;
+  }
+  const parts = ip.split(".").map((segment) => Number(segment));
+  if (
+    parts.length !== 4 ||
+    parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)
+  ) {
+    return null;
+  }
+  return [parts[0]!, parts[1]!, parts[2]!, parts[3]!];
+}
+
+function extractMappedIpv4(
+  host: string,
+): [number, number, number, number] | null {
+  if (!host.startsWith("::ffff:")) {
+    return null;
+  }
+  const rest = host.slice("::ffff:".length);
+  const dotted = parseIpv4Octets(rest);
+  if (dotted) {
+    return dotted;
+  }
+  const hexGroups = rest.split(":");
+  if (hexGroups.length !== 2) {
+    return null;
+  }
+  const hi = Number.parseInt(hexGroups[0]!, 16);
+  const lo = Number.parseInt(hexGroups[1]!, 16);
+  if (
+    Number.isNaN(hi) ||
+    Number.isNaN(lo) ||
+    hi < 0 ||
+    hi > 0xffff ||
+    lo < 0 ||
+    lo > 0xffff
+  ) {
+    return null;
+  }
+  return [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff];
+}
+
+function isBlockedIpv4(
+  octets: [number, number, number, number],
+  allowLoopback: boolean,
+): boolean {
+  const [a, b] = octets;
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (incl. 169.254.169.254 metadata)
+  if (a === 10) return true; // RFC 1918
+  if (a === 172 && b >= 16 && b <= 31) return true; // RFC 1918
+  if (a === 192 && b === 168) return true; // RFC 1918
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+  if (a >= 224) return true; // multicast / reserved
+  if (a === 127) return !allowLoopback; // loopback
+  return false;
+}
+
+export function isLoopbackHostname(rawHostname: string): boolean {
+  const host = rawHostname
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
+  if (host === "localhost" || host.endsWith(".localhost")) {
+    return true;
+  }
+  if (host === "::1" || host === "0:0:0:0:0:0:0:1") {
+    return true;
+  }
+  const octets = parseIpv4Octets(host);
+  if (octets && octets[0] === 127) {
+    return true;
+  }
+  if (isIPv6(host)) {
+    const mapped = extractMappedIpv4(host);
+    if (mapped && mapped[0] === 127) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function assertSafeBackchannelUrl(
+  rawUrl: string,
+  options?: { nodeEnv?: string },
+): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    throw new Error("backchannel_logout_uri must not be empty");
+  }
+  if (trimmed.includes("#")) {
+    throw new Error("backchannel_logout_uri must not include a fragment");
+  }
+
+  const parsed = new URL(trimmed);
+  const nodeEnv = resolveNodeEnv(options?.nodeEnv);
+  const isProd = nodeEnv === "production";
+  const allowLoopback = !isProd;
+
   if (parsed.username || parsed.password) {
     throw new Error("backchannel_logout_uri must not contain credentials");
   }
+  if (isProd) {
+    if (parsed.protocol !== "https:") {
+      throw new Error("backchannel_logout_uri must use https in production");
+    }
+  } else if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new Error("backchannel_logout_uri must use http or https");
+  }
+
+  const host = parsed.hostname
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
+  if (!host) {
+    throw new Error("backchannel_logout_uri must include a valid host");
+  }
+  if (host.endsWith(".local") || host.endsWith(".internal")) {
+    throw new Error(
+      "backchannel_logout_uri must not point to a private or reserved host",
+    );
+  }
+  if (host === "localhost" || host.endsWith(".localhost")) {
+    if (!allowLoopback) {
+      throw new Error(
+        "backchannel_logout_uri must not point to localhost in production",
+      );
+    }
+    return parsed.toString();
+  }
+
+  const ipv4Octets = parseIpv4Octets(host);
+  if (ipv4Octets) {
+    if (isBlockedIpv4(ipv4Octets, allowLoopback)) {
+      throw new Error(
+        "backchannel_logout_uri must not point to a private, loopback, or link-local address",
+      );
+    }
+    return parsed.toString();
+  }
+
+  if (isIPv6(host)) {
+    if (host === "::" || host === "0:0:0:0:0:0:0:0") {
+      throw new Error(
+        "backchannel_logout_uri must not point to an unspecified address",
+      );
+    }
+    if (host === "::1" || host === "0:0:0:0:0:0:0:1") {
+      if (!allowLoopback) {
+        throw new Error(
+          "backchannel_logout_uri must not point to loopback in production",
+        );
+      }
+      return parsed.toString();
+    }
+    const mapped = extractMappedIpv4(host);
+    if (mapped) {
+      if (isBlockedIpv4(mapped, allowLoopback)) {
+        throw new Error(
+          "backchannel_logout_uri must not point to a private, loopback, or link-local address",
+        );
+      }
+      return parsed.toString();
+    }
+    if (/^fe[89ab]/i.test(host) || /^f[cd]/i.test(host) || /^ff/i.test(host)) {
+      throw new Error(
+        "backchannel_logout_uri must not point to a private or link-local IPv6 address",
+      );
+    }
+  }
+
   return parsed.toString();
 }
 
@@ -465,6 +642,7 @@ export async function revokeUserAppAccess(
     actorUserId: string | null;
     reason: string;
     reqMeta?: RequestMeta;
+    preCapturedSessionIds?: readonly string[];
   },
   deps?: RevocationDeps,
 ): Promise<{
@@ -490,15 +668,20 @@ export async function revokeUserAppAccess(
     .where(eq(portalApps.id, input.appId))
     .limit(1);
 
-  const existingGrants = await database
-    .select({ sessionId: sessionAppGrants.sessionId })
-    .from(sessionAppGrants)
-    .where(
-      and(
-        eq(sessionAppGrants.userId, input.userId),
-        eq(sessionAppGrants.appId, input.appId),
-      ),
-    );
+  const capturedSessionIds =
+    input.preCapturedSessionIds !== undefined
+      ? Array.from(new Set(input.preCapturedSessionIds.filter(Boolean)))
+      : (
+          await database
+            .select({ sessionId: sessionAppGrants.sessionId })
+            .from(sessionAppGrants)
+            .where(
+              and(
+                eq(sessionAppGrants.userId, input.userId),
+                eq(sessionAppGrants.appId, input.appId),
+              ),
+            )
+        ).map((grant) => grant.sessionId);
 
   const oauthClientId = appRow?.oauthClientId ?? null;
 
@@ -543,13 +726,13 @@ export async function revokeUserAppAccess(
   const logoutUri = appRow?.backchannelLogoutUri?.trim();
   const targets: LogoutTarget[] =
     oauthClientId && logoutUri
-      ? existingGrants.length > 0
+      ? capturedSessionIds.length > 0
         ? buildUniqueLogoutTargets(
-            existingGrants.map((grant) => ({
+            capturedSessionIds.map((sessionId) => ({
               appId: input.appId,
               oauthClientId,
               backchannelLogoutUri: logoutUri,
-              sessionId: grant.sessionId,
+              sessionId,
             })),
           )
         : [

@@ -47,6 +47,10 @@ export interface IntegrationKit {
   };
 }
 
+function phpSingleQuote(value: string): string {
+  return `'${value.replaceAll("\\", "\\\\").replaceAll("'", "\\'")}'`;
+}
+
 function buildCommonPromptHeader(params: {
   stackLabel: string;
   input: IntegrationKitInput;
@@ -171,7 +175,7 @@ class SsoController
             'response_type' => 'code',
             'client_id' => config('services.sso.client_id'),
             'redirect_uri' => config('services.sso.redirect_uri'),
-            'scope' => config('services.sso.scopes', '${urls.scopes}'),
+            'scope' => config('services.sso.scopes', ${phpSingleQuote(urls.scopes)}),
             'state' => $state,
             'nonce' => $nonce,
             'code_challenge' => $challenge,
@@ -220,7 +224,7 @@ class SsoController
         $allowedRoles = ${JSON.stringify(input.availableRoles)};
         $appRole = in_array($claims['app_role'] ?? '', $allowedRoles, true)
             ? $claims['app_role']
-            : '${input.defaultRole}';
+            : ${phpSingleQuote(input.defaultRole)};
 
         $request->session()->regenerate();
         $request->session()->put('sso_role', $appRole);
@@ -238,7 +242,7 @@ function isSsoTokenActive(string $accessToken): bool
 {
     $res = Http::asForm()
         ->withBasicAuth(config('services.sso.client_id'), config('services.sso.client_secret'))
-        ->post('${urls.introspectUrl}', ['token' => $accessToken])
+        ->post(${phpSingleQuote(urls.introspectUrl)}, ['token' => $accessToken])
         ->throw()
         ->json();
 
@@ -250,7 +254,11 @@ function isSsoTokenActive(string $accessToken): bool
 public function backchannelLogout(Request $request)
 {
     $logoutToken = (string) $request->input('logout_token');
-    $jwks = Http::get('${urls.jwksUrl}')->throw()->json();
+    abort_unless(substr_count($logoutToken, '.') === 2, 400);
+    $header = json_decode(JWT::urlsafeB64Decode(explode('.', $logoutToken)[0]), true);
+    abort_unless(is_array($header) && ($header['typ'] ?? null) === 'logout+jwt', 400);
+
+    $jwks = Http::get(${phpSingleQuote(urls.jwksUrl)})->throw()->json();
     $claims = (array) JWT::decode($logoutToken, JWK::parseKeySet($jwks));
     $events = (array) ($claims['events'] ?? []);
 
@@ -317,7 +325,7 @@ import { createRemoteJWKSet, jwtVerify } from "jose";
 import { NextRequest, NextResponse } from "next/server";
 
 const ALLOWED_ROLES = new Set(${JSON.stringify(input.availableRoles)});
-const jwks = createRemoteJWKSet(new URL("${urls.jwksUrl}"));
+const jwks = createRemoteJWKSet(new URL(${JSON.stringify(urls.jwksUrl)}));
 
 export async function GET(request: NextRequest) {
   const code = request.nextUrl.searchParams.get("code");
@@ -334,7 +342,7 @@ export async function GET(request: NextRequest) {
     \`\${process.env.SSO_CLIENT_ID}:\${process.env.SSO_CLIENT_SECRET}\`,
   ).toString("base64");
 
-  const tokenRes = await fetch("${urls.tokenUrl}", {
+  const tokenRes = await fetch(${JSON.stringify(urls.tokenUrl)}, {
     method: "POST",
     headers: {
       "Content-Type": "application/x-www-form-urlencoded",
@@ -358,7 +366,7 @@ export async function GET(request: NextRequest) {
     audience: process.env.SSO_CLIENT_ID!,
   });
 
-  if (expectedNonce && payload.nonce !== expectedNonce) {
+  if (!expectedNonce || payload.nonce !== expectedNonce) {
     return NextResponse.json({ error: "Invalid nonce" }, { status: 403 });
   }
 
@@ -366,7 +374,7 @@ export async function GET(request: NextRequest) {
   const email = typeof payload.email === "string" ? payload.email.toLowerCase() : "";
   const emailVerified = payload.email_verified === true;
   const rawRole = typeof payload.app_role === "string" ? payload.app_role : "";
-  const appRole = ALLOWED_ROLES.has(rawRole) ? rawRole : "${input.defaultRole}";
+  const appRole = ALLOWED_ROLES.has(rawRole) ? rawRole : ${JSON.stringify(input.defaultRole)};
   const groups = Array.isArray(payload.groups) ? payload.groups.map(String) : [];
 
   // 1. Look up local user by sso_sub === sub
@@ -391,7 +399,7 @@ export async function introspectSsoToken(accessToken: string): Promise<boolean> 
     \`\${process.env.SSO_CLIENT_ID}:\${process.env.SSO_CLIENT_SECRET}\`,
   ).toString("base64");
 
-  const res = await fetch("${urls.introspectUrl}", {
+  const res = await fetch(${JSON.stringify(urls.introspectUrl)}, {
     method: "POST",
     headers: {
       "Content-Type": "application/x-www-form-urlencoded",
@@ -506,7 +514,7 @@ func NewOAuthConfig(ctx context.Context) (*oidc.Provider, *oauth2.Config, error)
 \t\tClientSecret: os.Getenv("SSO_CLIENT_SECRET"),
 \t\tRedirectURL:  os.Getenv("SSO_REDIRECT_URI"),
 \t\tEndpoint:     provider.Endpoint(),
-\t\tScopes:       strings.Fields("${urls.scopes}"),
+\t\tScopes:       strings.Fields(${JSON.stringify(urls.scopes)}),
 \t}
 \treturn provider, cfg, nil
 }
@@ -536,21 +544,21 @@ func HandleCallback(w http.ResponseWriter, r *http.Request, provider *oidc.Provi
 \t}
 
 \tvar claims Claims
-\tif err := idToken.Claims(&claims); err != nil || (expectedNonce != "" && claims.Nonce != expectedNonce) {
+\tif err := idToken.Claims(&claims); err != nil || expectedNonce == "" || claims.Nonce != expectedNonce {
 \t\thttp.Error(w, "invalid claims", http.StatusForbidden)
 \t\treturn
 \t}
 
 \t// 1. Find user by sso_sub == claims.Sub
 \t// 2. If missing && claims.EmailVerified, link legacy user by strings.ToLower(claims.Email) -> set sso_sub = claims.Sub
-\t// 3. Enforce allowlisted claims.AppRole (fallback "${input.defaultRole}") and scope by claims.Groups
+\t// 3. Enforce allowlisted claims.AppRole (fallback ${JSON.stringify(input.defaultRole)}) and scope by claims.Groups
 \thttp.Redirect(w, r, "/dashboard", http.StatusFound)
 }`;
 
   const optionalSecuritySnippet = `// Optional 1: RFC 7662 Token Introspection
 func IntrospectToken(ctx context.Context, accessToken string) (bool, error) {
 \tform := url.Values{"token": {accessToken}}
-\treq, err := http.NewRequestWithContext(ctx, http.MethodPost, "${urls.introspectUrl}", strings.NewReader(form.Encode()))
+\treq, err := http.NewRequestWithContext(ctx, http.MethodPost, ${JSON.stringify(urls.introspectUrl)}, strings.NewReader(form.Encode()))
 \tif err != nil {
 \t\treturn false, err
 \t}
@@ -575,8 +583,21 @@ func IntrospectToken(ctx context.Context, accessToken string) (bool, error) {
 // Optional 2: Back-Channel Logout handler (POST ${urls.backchannelUri})
 func HandleBackchannelLogout(w http.ResponseWriter, r *http.Request, provider *oidc.Provider, clientID string) {
 \tlogoutToken := r.PostFormValue("logout_token")
-\tif logoutToken == "" {
-\t\thttp.Error(w, "missing logout_token", http.StatusBadRequest)
+\tparts := strings.Split(logoutToken, ".")
+\tif logoutToken == "" || len(parts) != 3 {
+\t\thttp.Error(w, "missing or malformed logout_token", http.StatusBadRequest)
+\t\treturn
+\t}
+\thdrBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+\tif err != nil {
+\t\thttp.Error(w, "invalid logout_token header", http.StatusBadRequest)
+\t\treturn
+\t}
+\tvar hdr struct {
+\t\tTyp string \`json:"typ"\`
+\t}
+\tif err := json.Unmarshal(hdrBytes, &hdr); err != nil || hdr.Typ != "logout+jwt" {
+\t\thttp.Error(w, "invalid logout_token typ", http.StatusBadRequest)
 \t\treturn
 \t}
 \tverified, err := provider.Verifier(&oidc.Config{ClientID: clientID}).Verify(r.Context(), logoutToken)

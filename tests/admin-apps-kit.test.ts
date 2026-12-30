@@ -7,6 +7,7 @@ import {
   oauthAccessToken,
   oauthClient,
   oauthRefreshToken,
+  portalApps,
   sessionAppGrants,
   type PortalAppRow,
 } from "@/db/schema";
@@ -38,9 +39,13 @@ vi.mock("@/lib/audit", () => ({
   getRequestMeta: () => ({ ipAddress: "127.0.0.1", userAgent: "vitest" }),
 }));
 
-vi.mock("@/lib/auth/revocation", () => ({
-  revokeUserAppAccess: mockRevokeUserAppAccess,
-}));
+vi.mock("@/lib/auth/revocation", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/auth/revocation")>();
+  return {
+    ...actual,
+    revokeUserAppAccess: mockRevokeUserAppAccess,
+  };
+});
 
 vi.mock("@/lib/auth", () => ({
   auth: {
@@ -66,6 +71,7 @@ import {
   rotateAppClientSecret,
   updatePortalApp,
 } from "@/lib/apps/service";
+import { assertSafeBackchannelUrl } from "@/lib/auth/revocation";
 import { generateIntegrationKit } from "@/lib/integration/kit-generator";
 import {
   GET as getAppsRoute,
@@ -474,7 +480,6 @@ describe("Task 8: Apps CRUD, OIDC Client Lifecycle & AI Integration Kit", () => 
             undefined,
             {
               db: mockDb as never,
-              adminUpdateOAuthClient: mockAdminUpdateOAuthClient,
               writeAuditLog: mockWriteAuditLog,
               revokeUserAppAccess: mockRevokeUserAppAccess,
             },
@@ -482,6 +487,177 @@ describe("Task 8: Apps CRUD, OIDC Client Lifecycle & AI Integration Kit", () => 
         ).rejects.toMatchObject({ status: 403 });
       },
     );
+
+    it("blocks regular admin from unarchiving an archived SSO app or mutating SSO availableRoles/defaultRole", async () => {
+      const archivedSso = makePortalApp({ status: "archived" });
+      mockDb.select
+        .mockReturnValueOnce(makeSelectChain([archivedSso]))
+        .mockReturnValueOnce(
+          makeSelectChain([
+            {
+              clientId: archivedSso.oauthClientId,
+              userId: "sa-1",
+              redirectUris: ["https://erp.example.test/cb"],
+              postLogoutRedirectUris: null,
+              backchannelLogoutUri: null,
+              disabled: true,
+            },
+          ]),
+        );
+
+      await expect(
+        updatePortalApp(
+          archivedSso.id,
+          { status: "active" },
+          { id: "adm-1", systemRole: "admin" },
+          new Headers(),
+          undefined,
+          {
+            db: mockDb as never,
+            writeAuditLog: mockWriteAuditLog,
+            revokeUserAppAccess: mockRevokeUserAppAccess,
+          },
+        ),
+      ).rejects.toMatchObject({ status: 403 });
+
+      const activeSso = makePortalApp({ status: "active" });
+      mockDb.select
+        .mockReturnValueOnce(makeSelectChain([activeSso]))
+        .mockReturnValueOnce(makeSelectChain([]));
+
+      await expect(
+        updatePortalApp(
+          activeSso.id,
+          { availableRoles: ["admin", "viewer"], defaultRole: "viewer" },
+          { id: "adm-1", systemRole: "admin" },
+          new Headers(),
+          undefined,
+          {
+            db: mockDb as never,
+            writeAuditLog: mockWriteAuditLog,
+            revokeUserAppAccess: mockRevokeUserAppAccess,
+          },
+        ),
+      ).rejects.toMatchObject({ status: 403 });
+
+      mockDb.select
+        .mockReturnValueOnce(makeSelectChain([activeSso]))
+        .mockReturnValueOnce(makeSelectChain([]));
+
+      await expect(
+        updatePortalApp(
+          activeSso.id,
+          { defaultRole: "editor" },
+          { id: "adm-1", systemRole: "admin" },
+          new Headers(),
+          undefined,
+          {
+            db: mockDb as never,
+            writeAuditLog: mockWriteAuditLog,
+            revokeUserAppAccess: mockRevokeUserAppAccess,
+          },
+        ),
+      ).rejects.toMatchObject({ status: 403 });
+    });
+
+    it("enforces SSRF and production https:// checks on updatePortalApp even when clearing nullable fields or editing as another super_admin", async () => {
+      const existing = makePortalApp({ iconUrl: "https://cdn.example.test/icon.png" });
+      const oauthRow = {
+        clientId: existing.oauthClientId,
+        userId: "sa-1",
+        redirectUris: ["https://erp.example.test/cb"],
+        postLogoutRedirectUris: null,
+        backchannelLogoutUri: null,
+        disabled: false,
+      };
+
+      for (const badBcl of [
+        "https://169.254.169.254/latest/meta-data",
+        "https://[::ffff:169.254.169.254]/bcl",
+        "https://10.0.0.5/bcl",
+        "https://172.16.0.1/bcl",
+        "https://192.168.1.1/bcl",
+        "https://[fe80::1]/bcl",
+        "https://[fd00::1]/bcl",
+      ]) {
+        mockDb.select
+          .mockReturnValueOnce(makeSelectChain([existing]))
+          .mockReturnValueOnce(makeSelectChain([oauthRow]));
+
+        await expect(
+          updatePortalApp(
+            existing.id,
+            { iconUrl: null, backchannelLogoutUri: badBcl },
+            { id: "sa-2", systemRole: "super_admin" },
+            new Headers(),
+            undefined,
+            { db: mockDb as never },
+          ),
+        ).rejects.toMatchObject({ status: 400, code: "INVALID_BACKCHANNEL_URI" });
+
+        expect(() =>
+          assertSafeBackchannelUrl(badBcl, { nodeEnv: "test" }),
+        ).toThrow();
+      }
+
+      mockGetEnv.mockReturnValue({
+        APP_URL,
+        NODE_ENV: "production",
+        SSO_BRAND_NAME: "SSO Oki",
+        SESSION_MAX_AGE_SECONDS: 604800,
+      });
+
+      for (const badProdBcl of [
+        "http://erp.example.test/bcl",
+        "https://localhost/bcl",
+        "https://127.0.0.1/bcl",
+      ]) {
+        mockDb.select
+          .mockReturnValueOnce(makeSelectChain([existing]))
+          .mockReturnValueOnce(makeSelectChain([oauthRow]));
+
+        await expect(
+          updatePortalApp(
+            existing.id,
+            { iconUrl: null, backchannelLogoutUri: badProdBcl },
+            { id: "sa-2", systemRole: "super_admin" },
+            new Headers(),
+            undefined,
+            { db: mockDb as never },
+          ),
+        ).rejects.toMatchObject({ status: 400, code: "INVALID_BACKCHANNEL_URI" });
+      }
+
+      mockDb.select
+        .mockReturnValueOnce(makeSelectChain([existing]))
+        .mockReturnValueOnce(makeSelectChain([oauthRow]));
+      await expect(
+        updatePortalApp(
+          existing.id,
+          { redirectUris: ["http://erp.example.test/cb"] },
+          { id: "sa-2", systemRole: "super_admin" },
+          new Headers(),
+          undefined,
+          { db: mockDb as never },
+        ),
+      ).rejects.toMatchObject({ status: 400, code: "INVALID_URL" });
+
+      mockDb.select
+        .mockReturnValueOnce(makeSelectChain([existing]))
+        .mockReturnValueOnce(makeSelectChain([oauthRow]));
+      await expect(
+        updatePortalApp(
+          existing.id,
+          { postLogoutRedirectUris: ["http://localhost:3000/out"] },
+          { id: "sa-2", systemRole: "super_admin" },
+          new Headers(),
+          undefined,
+          { db: mockDb as never },
+        ),
+      ).rejects.toMatchObject({ status: 400, code: "INVALID_URL" });
+
+      expect(mockDb.update).not.toHaveBeenCalled();
+    });
 
     it("allows regular admin to update non-security display fields on an SSO app", async () => {
       const existing = makePortalApp();
@@ -520,7 +696,6 @@ describe("Task 8: Apps CRUD, OIDC Client Lifecycle & AI Integration Kit", () => 
         undefined,
         {
           db: mockDb as never,
-          adminUpdateOAuthClient: mockAdminUpdateOAuthClient,
           writeAuditLog: mockWriteAuditLog,
           revokeUserAppAccess: mockRevokeUserAppAccess,
         },
@@ -555,7 +730,6 @@ describe("Task 8: Apps CRUD, OIDC Client Lifecycle & AI Integration Kit", () => 
           undefined,
           {
             db: mockDb as never,
-            adminUpdateOAuthClient: mockAdminUpdateOAuthClient,
             writeAuditLog: mockWriteAuditLog,
             revokeUserAppAccess: mockRevokeUserAppAccess,
           },
@@ -570,7 +744,7 @@ describe("Task 8: Apps CRUD, OIDC Client Lifecycle & AI Integration Kit", () => 
       expect(mockDb.update).not.toHaveBeenCalled();
     });
 
-    it("Review Focus #5: downgrading audience from external_allowed to internal_only atomically purges external assignments, revokes tokens, and writes admin.access.updated audit log", async () => {
+    it("Review Focus #5: downgrading audience from external_allowed to internal_only atomically purges external assignments, orphaned external tokens & grants inside tx, preserves sid on BCL, and writes admin.access.updated audit log", async () => {
       const existing = makePortalApp({ audience: "external_allowed" });
       const updated = makePortalApp({ audience: "internal_only" });
 
@@ -583,7 +757,7 @@ describe("Task 8: Apps CRUD, OIDC Client Lifecycle & AI Integration Kit", () => 
               userId: "sa-1",
               redirectUris: ["https://erp.example.test/cb"],
               postLogoutRedirectUris: null,
-              backchannelLogoutUri: null,
+              backchannelLogoutUri: "https://erp.example.test/bcl",
               disabled: false,
             },
           ]),
@@ -601,11 +775,25 @@ describe("Task 8: Apps CRUD, OIDC Client Lifecycle & AI Integration Kit", () => 
           makeSelectChain([{ userId: "ext-u1" }, { userId: "ext-u2" }]),
         )
         // external users holding active session_app_grants for this app
-        .mockReturnValueOnce(makeSelectChain([{ userId: "ext-u3" }]));
+        .mockReturnValueOnce(
+          makeSelectChain([
+            { id: "sg-ext-1", userId: "ext-u3", sessionId: "sess-ext-3" },
+          ]),
+        )
+        // orphaned external access tokens
+        .mockReturnValueOnce(
+          makeSelectChain([{ id: "at-ext-1", userId: "ext-orphan" }]),
+        )
+        // orphaned external refresh tokens
+        .mockReturnValueOnce(
+          makeSelectChain([{ id: "rt-ext-1", userId: "ext-orphan" }]),
+        );
 
-      mockDb.delete
-        .mockReturnValueOnce(makeMutationChain([{ id: "ua-ext-1" }]))
-        .mockReturnValueOnce(makeMutationChain([{ id: "ga-ext-1" }]));
+      const deletedTables: unknown[] = [];
+      mockDb.delete.mockImplementation((tbl: unknown) => {
+        deletedTables.push(tbl);
+        return makeMutationChain([{ id: "deleted-row" }]);
+      });
       mockDb.update.mockReturnValueOnce(makeMutationChain([updated]));
 
       const result = await updatePortalApp(
@@ -616,7 +804,6 @@ describe("Task 8: Apps CRUD, OIDC Client Lifecycle & AI Integration Kit", () => 
         { ipAddress: "10.0.0.2", userAgent: "vitest" },
         {
           db: mockDb as never,
-          adminUpdateOAuthClient: mockAdminUpdateOAuthClient,
           writeAuditLog: mockWriteAuditLog,
           revokeUserAppAccess: mockRevokeUserAppAccess,
         },
@@ -624,9 +811,12 @@ describe("Task 8: Apps CRUD, OIDC Client Lifecycle & AI Integration Kit", () => 
 
       expect(result.app.audience).toBe("internal_only");
       expect(result.purgedExternalCount).toBe(2);
-      expect(mockDb.delete).toHaveBeenCalledWith(appUserAssignments);
-      expect(mockDb.delete).toHaveBeenCalledWith(appGroupAssignments);
-      expect(mockRevokeUserAppAccess).toHaveBeenCalledTimes(3);
+      expect(deletedTables).toContain(oauthAccessToken);
+      expect(deletedTables).toContain(oauthRefreshToken);
+      expect(deletedTables).toContain(sessionAppGrants);
+      expect(deletedTables).toContain(appUserAssignments);
+      expect(deletedTables).toContain(appGroupAssignments);
+      expect(mockRevokeUserAppAccess).toHaveBeenCalledTimes(4);
       expect(mockRevokeUserAppAccess).toHaveBeenCalledWith(
         expect.objectContaining({ userId: "ext-u1", appId: existing.id }),
       );
@@ -634,7 +824,14 @@ describe("Task 8: Apps CRUD, OIDC Client Lifecycle & AI Integration Kit", () => 
         expect.objectContaining({ userId: "ext-u2", appId: existing.id }),
       );
       expect(mockRevokeUserAppAccess).toHaveBeenCalledWith(
-        expect.objectContaining({ userId: "ext-u3", appId: existing.id }),
+        expect.objectContaining({
+          userId: "ext-u3",
+          appId: existing.id,
+          preCapturedSessionIds: ["sess-ext-3"],
+        }),
+      );
+      expect(mockRevokeUserAppAccess).toHaveBeenCalledWith(
+        expect.objectContaining({ userId: "ext-orphan", appId: existing.id }),
       );
       expect(mockWriteAuditLog).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -648,7 +845,7 @@ describe("Task 8: Apps CRUD, OIDC Client Lifecycle & AI Integration Kit", () => 
       );
     });
 
-    it("archiving an SSO app disables the OAuth client, revokes tokens & session_app_grants, and writes admin.app.archived", async () => {
+    it("archiving an SSO app disables the OAuth client atomically inside tx, revokes tokens & session_app_grants, preserves sid on BCL, and writes admin.app.archived", async () => {
       const existing = makePortalApp({ status: "active" });
       const archived = makePortalApp({ status: "archived" });
 
@@ -667,7 +864,9 @@ describe("Task 8: Apps CRUD, OIDC Client Lifecycle & AI Integration Kit", () => 
           ]),
         )
         // affected users snapshots from grants, access tokens, refresh tokens
-        .mockReturnValueOnce(makeSelectChain([{ userId: "u-1" }]))
+        .mockReturnValueOnce(
+          makeSelectChain([{ userId: "u-1", sessionId: "sess-u1-a" }]),
+        )
         .mockReturnValueOnce(makeSelectChain([{ userId: "u-2" }]))
         .mockReturnValueOnce(makeSelectChain([{ userId: "u-1" }]));
 
@@ -676,9 +875,20 @@ describe("Task 8: Apps CRUD, OIDC Client Lifecycle & AI Integration Kit", () => 
         deletedTables.push(tbl);
         return makeMutationChain([{ id: "row-1" }]);
       });
-      mockDb.update
-        .mockReturnValueOnce(makeMutationChain([])) // oauth_client disabled
-        .mockReturnValueOnce(makeMutationChain([archived])); // portal_apps status=archived
+      const updatedTables: Array<{ tbl: unknown; payload: unknown }> = [];
+      mockDb.update.mockImplementation((tbl: unknown) => {
+        const chain = {
+          set: vi.fn((payload: unknown) => {
+            updatedTables.push({ tbl, payload });
+            return chain;
+          }),
+          where: vi.fn().mockReturnThis(),
+          returning: vi
+            .fn()
+            .mockResolvedValue(tbl === portalApps ? [archived] : []),
+        };
+        return chain;
+      });
 
       const result = await updatePortalApp(
         existing.id,
@@ -688,25 +898,30 @@ describe("Task 8: Apps CRUD, OIDC Client Lifecycle & AI Integration Kit", () => 
         undefined,
         {
           db: mockDb as never,
-          adminUpdateOAuthClient: mockAdminUpdateOAuthClient,
           writeAuditLog: mockWriteAuditLog,
           revokeUserAppAccess: mockRevokeUserAppAccess,
         },
       );
 
       expect(result.app.status).toBe("archived");
-      expect(mockAdminUpdateOAuthClient).toHaveBeenCalledWith(
+      expect(mockAdminUpdateOAuthClient).not.toHaveBeenCalled();
+      expect(updatedTables).toContainEqual(
         expect.objectContaining({
-          body: expect.objectContaining({
-            client_id: existing.oauthClientId,
-            update: expect.objectContaining({ disabled: true }),
-          }),
+          tbl: oauthClient,
+          payload: expect.objectContaining({ disabled: true }),
         }),
       );
       expect(deletedTables).toContain(oauthAccessToken);
       expect(deletedTables).toContain(oauthRefreshToken);
       expect(deletedTables).toContain(sessionAppGrants);
       expect(mockRevokeUserAppAccess).toHaveBeenCalledTimes(2);
+      expect(mockRevokeUserAppAccess).toHaveBeenCalledWith(
+        expect.objectContaining({
+          userId: "u-1",
+          appId: existing.id,
+          preCapturedSessionIds: ["sess-u1-a"],
+        }),
+      );
       expect(mockWriteAuditLog).toHaveBeenCalledWith(
         expect.objectContaining({
           eventType: "admin.app.archived",
@@ -838,6 +1053,35 @@ describe("Task 8: Apps CRUD, OIDC Client Lifecycle & AI Integration Kit", () => 
         expect(stack.optionalSecuritySnippet.toLowerCase()).toContain("backchannel");
         expect(stack.optionalSecuritySnippet).toContain("logout_token");
       }
+
+      expect(kit.stacks.nextjs.codeSnippet).toContain(
+        "if (!expectedNonce || payload.nonce !== expectedNonce)",
+      );
+      expect(kit.stacks.golang.codeSnippet).toContain(
+        'expectedNonce == "" || claims.Nonce != expectedNonce',
+      );
+      expect(kit.stacks.laravel.optionalSecuritySnippet).toContain(
+        "logout+jwt",
+      );
+      expect(kit.stacks.golang.optionalSecuritySnippet).toContain("logout+jwt");
+    });
+
+    it("safely escapes quotes and backslashes in defaultRole across Laravel, Next.js, and Golang snippets", () => {
+      const trickyRole = `o'admin"\\role`;
+      const kit = generateIntegrationKit({
+        appName: "Escaped App",
+        appSlug: "escaped-app",
+        issuerUrl: "https://sso.example.test",
+        clientId: "client_esc",
+        redirectUris: ["https://esc.example.test/cb"],
+        availableRoles: [trickyRole],
+        defaultRole: trickyRole,
+        audience: "internal_only",
+      });
+
+      expect(kit.stacks.laravel.codeSnippet).toContain(`'o\\'admin"\\\\role'`);
+      expect(kit.stacks.nextjs.codeSnippet).toContain(JSON.stringify(trickyRole));
+      expect(kit.stacks.golang.codeSnippet).toContain(JSON.stringify(trickyRole));
     });
   });
 

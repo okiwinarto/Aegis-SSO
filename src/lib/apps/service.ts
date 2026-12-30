@@ -27,7 +27,12 @@ import {
 import { writeAuditLog as defaultWriteAuditLog } from "@/lib/audit";
 import { auth } from "@/lib/auth";
 import { runAppRevocations, type AdminRole } from "@/lib/auth/admin-guard";
-import { revokeUserAppAccess as defaultRevokeUserAppAccess } from "@/lib/auth/revocation";
+import {
+  assertSafeBackchannelUrl,
+  isLoopbackHostname,
+  revokeUserAppAccess as defaultRevokeUserAppAccess,
+} from "@/lib/auth/revocation";
+import { getEnv } from "@/lib/env";
 import type { RequestMeta } from "@/lib/invites/service";
 import { isSafeLaunchUrl } from "@/lib/portal/url";
 
@@ -124,35 +129,12 @@ export interface AdminCreateOAuthClientParams {
   };
 }
 
-export interface AdminUpdateOAuthClientParams {
-  headers: Headers;
-  body: {
-    client_id: string;
-    update: {
-      client_name?: string;
-      client_uri?: string;
-      logo_uri?: string;
-      redirect_uris?: string[];
-      post_logout_redirect_uris?: string[];
-      backchannel_logout_uri?: string;
-      grant_types?: string[];
-      scope?: string;
-      disabled?: boolean;
-      skip_consent?: boolean;
-      enable_end_session?: boolean;
-    };
-  };
-}
-
 export interface AppServiceDeps {
   db?: Database;
   writeAuditLog?: typeof defaultWriteAuditLog;
   adminCreateOAuthClient?: (
     params: AdminCreateOAuthClientParams,
   ) => Promise<{ client_id: string; client_secret?: string }>;
-  adminUpdateOAuthClient?: (
-    params: AdminUpdateOAuthClientParams,
-  ) => Promise<unknown>;
   revokeUserAppAccess?: typeof defaultRevokeUserAppAccess;
   now?: () => Date;
 }
@@ -265,11 +247,12 @@ function defaultAdminCreateOAuthClient(params: AdminCreateOAuthClientParams) {
   });
 }
 
-function defaultAdminUpdateOAuthClient(params: AdminUpdateOAuthClientParams) {
-  return auth.api.adminUpdateOAuthClient({
-    headers: params.headers,
-    body: params.body,
-  });
+function resolveNodeEnv(): string {
+  try {
+    return getEnv().NODE_ENV;
+  } catch {
+    return process.env.NODE_ENV ?? "production";
+  }
 }
 
 function mapOAuthClientError(err: unknown, fallbackMessage: string): AppServiceError {
@@ -407,9 +390,51 @@ function normalizeOptionalHttpUrl(
   return assertSafeHttpUrl(trimmed, label, options);
 }
 
+function validateRedirectUri(
+  raw: string,
+  label: string,
+  nodeEnv: string,
+): string {
+  const valid = assertSafeHttpUrl(raw, label, { forbidFragment: true });
+  const parsed = new URL(valid);
+  if (parsed.protocol === "http:") {
+    if (nodeEnv === "production" || !isLoopbackHostname(parsed.hostname)) {
+      throw new AppServiceError(
+        `${label} harus menggunakan https://${nodeEnv === "production" ? " di produksi" : " (http hanya diizinkan untuk localhost saat pengembangan)"}.`,
+        400,
+        "INVALID_URL",
+      );
+    }
+  }
+  return valid;
+}
+
+function validateBackchannelLogoutUri(
+  raw: string | null | undefined,
+  nodeEnv: string,
+): string | null {
+  if (raw === undefined || raw === null) {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return null;
+  }
+  try {
+    return assertSafeBackchannelUrl(trimmed, { nodeEnv });
+  } catch (err) {
+    throw new AppServiceError(
+      err instanceof Error ? err.message : "Back-channel logout URI tidak valid.",
+      400,
+      "INVALID_BACKCHANNEL_URI",
+    );
+  }
+}
+
 function normalizeUriList(
   uris: readonly string[] | undefined,
   label: string,
+  nodeEnv: string,
 ): string[] {
   if (!uris || uris.length === 0) {
     return [];
@@ -424,7 +449,7 @@ function normalizeUriList(
     if (!trimmed) {
       continue;
     }
-    const valid = assertSafeHttpUrl(trimmed, label, { forbidFragment: true });
+    const valid = validateRedirectUri(trimmed, label, nodeEnv);
     if (!seen.has(valid)) {
       seen.add(valid);
       normalized.push(valid);
@@ -588,23 +613,24 @@ export async function createPortalApp(
       : ["member"];
   const defaultRole = normalizeDefaultRole(input.defaultRole, availableRoles);
 
+  const nodeEnv = resolveNodeEnv();
   const allowOfflineAccess =
     input.mode === "sso" ? Boolean(input.allowOfflineAccess) : false;
   const redirectUris =
     input.mode === "sso"
-      ? normalizeUriList(input.redirectUris, "Redirect URI")
+      ? normalizeUriList(input.redirectUris, "Redirect URI", nodeEnv)
       : [];
   const postLogoutRedirectUris =
     input.mode === "sso"
-      ? normalizeUriList(input.postLogoutRedirectUris, "Post-logout redirect URI")
+      ? normalizeUriList(
+          input.postLogoutRedirectUris,
+          "Post-logout redirect URI",
+          nodeEnv,
+        )
       : [];
   const backchannelLogoutUri =
     input.mode === "sso"
-      ? normalizeOptionalHttpUrl(
-          input.backchannelLogoutUri,
-          "Back-channel logout URI",
-          { forbidFragment: true },
-        )
+      ? validateBackchannelLogoutUri(input.backchannelLogoutUri, nodeEnv)
       : null;
 
   if (input.mode === "sso" && redirectUris.length === 0) {
@@ -771,11 +797,10 @@ export async function updatePortalApp(
   const writeAuditLog = deps?.writeAuditLog ?? defaultWriteAuditLog;
   const createOAuthClient =
     deps?.adminCreateOAuthClient ?? defaultAdminCreateOAuthClient;
-  const updateOAuthClient =
-    deps?.adminUpdateOAuthClient ?? defaultAdminUpdateOAuthClient;
   const revokeUserAppAccess =
     deps?.revokeUserAppAccess ?? defaultRevokeUserAppAccess;
   const now = (deps?.now ?? (() => new Date()))();
+  const nodeEnv = resolveNodeEnv();
 
   const [existing] = await database
     .select()
@@ -880,9 +905,29 @@ export async function updatePortalApp(
     }
   }
 
-  if (input.status === "archived" && existing.mode === "sso") {
+  if (
+    existing.mode === "sso" &&
+    (input.status === "archived" ||
+      (existing.status === "archived" && input.status !== undefined))
+  ) {
     checkActorMutation(actor, "archive_sso_app");
   }
+
+  if (existing.mode === "sso") {
+    const rolesChanged =
+      input.availableRoles !== undefined &&
+      !stringArraysEqual(
+        input.availableRoles.map((r) => r.trim()),
+        existing.availableRoles,
+      );
+    const defaultRoleChanged =
+      input.defaultRole !== undefined &&
+      input.defaultRole.trim() !== existing.defaultRole;
+    if (rolesChanged || defaultRoleChanged) {
+      checkActorMutation(actor, "create_sso_app");
+    }
+  }
+
   checkActorMutation(actor, "update_app", changedFields);
 
   const nextMode = input.mode ?? existing.mode;
@@ -948,19 +993,19 @@ export async function updatePortalApp(
 
   const nextRedirectUris =
     input.redirectUris !== undefined
-      ? normalizeUriList(input.redirectUris, "Redirect URI")
+      ? normalizeUriList(input.redirectUris, "Redirect URI", nodeEnv)
       : prevRedirectUris;
   const nextPostLogoutUris =
     input.postLogoutRedirectUris !== undefined
-      ? normalizeUriList(input.postLogoutRedirectUris, "Post-logout redirect URI")
+      ? normalizeUriList(
+          input.postLogoutRedirectUris,
+          "Post-logout redirect URI",
+          nodeEnv,
+        )
       : prevPostLogoutUris;
   const nextBackchannelUri =
     input.backchannelLogoutUri !== undefined
-      ? normalizeOptionalHttpUrl(
-          input.backchannelLogoutUri,
-          "Back-channel logout URI",
-          { forbidFragment: true },
-        )
+      ? validateBackchannelLogoutUri(input.backchannelLogoutUri, nodeEnv)
       : prevBackchannelUri;
 
   const upgradingToSso = existing.mode === "bookmark" && nextMode === "sso";
@@ -1077,84 +1122,24 @@ export async function updatePortalApp(
     upgradedClientSecret = registered.client_secret;
   }
 
-  const nonNullOAuthUpdate: AdminUpdateOAuthClientParams["body"]["update"] = {};
   let hasOAuthSync = false;
-  let hasNullableOAuthClear = false;
 
   if (existing.oauthClientId && !upgradingToSso) {
-    if (nextName !== existing.name) {
-      nonNullOAuthUpdate.client_name = nextName;
-      hasOAuthSync = true;
-    }
-    if (nextLaunchUrl !== existing.launchUrl) {
-      nonNullOAuthUpdate.client_uri = nextLaunchUrl;
-      hasOAuthSync = true;
-    }
-    if (nextIconUrl !== existing.iconUrl) {
-      if (nextIconUrl) {
-        nonNullOAuthUpdate.logo_uri = nextIconUrl;
-      } else {
-        hasNullableOAuthClear = true;
-      }
-      hasOAuthSync = true;
-    }
-    if (input.redirectUris !== undefined && !stringArraysEqual(nextRedirectUris, prevRedirectUris)) {
-      nonNullOAuthUpdate.redirect_uris = nextRedirectUris;
-      hasOAuthSync = true;
-    }
     if (
-      input.postLogoutRedirectUris !== undefined &&
-      !stringArraysEqual(nextPostLogoutUris, prevPostLogoutUris)
+      nextName !== existing.name ||
+      nextLaunchUrl !== existing.launchUrl ||
+      nextIconUrl !== existing.iconUrl ||
+      (input.redirectUris !== undefined &&
+        !stringArraysEqual(nextRedirectUris, prevRedirectUris)) ||
+      (input.postLogoutRedirectUris !== undefined &&
+        !stringArraysEqual(nextPostLogoutUris, prevPostLogoutUris)) ||
+      (input.backchannelLogoutUri !== undefined &&
+        nextBackchannelUri !== prevBackchannelUri) ||
+      nextAllowOfflineAccess !== existing.allowOfflineAccess ||
+      isArchiving ||
+      isUnarchiving
     ) {
-      if (nextPostLogoutUris.length > 0) {
-        nonNullOAuthUpdate.post_logout_redirect_uris = nextPostLogoutUris;
-      } else {
-        hasNullableOAuthClear = true;
-      }
       hasOAuthSync = true;
-    }
-    if (input.backchannelLogoutUri !== undefined && nextBackchannelUri !== prevBackchannelUri) {
-      if (nextBackchannelUri) {
-        nonNullOAuthUpdate.backchannel_logout_uri = nextBackchannelUri;
-      } else {
-        hasNullableOAuthClear = true;
-      }
-      hasOAuthSync = true;
-    }
-    if (nextAllowOfflineAccess !== existing.allowOfflineAccess) {
-      nonNullOAuthUpdate.grant_types = buildOAuthGrantTypes(nextAllowOfflineAccess);
-      nonNullOAuthUpdate.scope = buildOAuthScope(nextAllowOfflineAccess);
-      hasOAuthSync = true;
-    }
-    if (isArchiving) {
-      nonNullOAuthUpdate.disabled = true;
-      hasOAuthSync = true;
-    } else if (isUnarchiving) {
-      nonNullOAuthUpdate.disabled = false;
-      hasOAuthSync = true;
-    }
-  }
-
-  // Better Auth 1.7.32 checks client.userId === session.user.id inside adminUpdateOAuthClient.
-  // Call it when injected in tests OR when the caller owns the OAuth client row and no nullable clear is needed.
-  const shouldInvokeAdminUpdateEndpoint =
-    Boolean(existing.oauthClientId) &&
-    !upgradingToSso &&
-    Object.keys(nonNullOAuthUpdate).length > 0 &&
-    (Boolean(deps?.adminUpdateOAuthClient) ||
-      (existingOAuth?.userId === actor.id && !hasNullableOAuthClear));
-
-  if (shouldInvokeAdminUpdateEndpoint && existing.oauthClientId) {
-    try {
-      await updateOAuthClient({
-        headers,
-        body: {
-          client_id: existing.oauthClientId,
-          update: nonNullOAuthUpdate,
-        },
-      });
-    } catch (err) {
-      throw mapOAuthClientError(err, "Gagal memperbarui OAuth client aplikasi.");
     }
   }
 
@@ -1162,8 +1147,23 @@ export async function updatePortalApp(
   let deletedExtUserAssignments = 0;
   let deletedExtGroupAssignments = 0;
   const audiencePurgedUserIds = new Set<string>();
+  const audiencePurgedSessionsByUser = new Map<string, Set<string>>();
   const archiveAffectedUserIds = new Set<string>();
+  const archiveSessionsByUser = new Map<string, Set<string>>();
   let updatedApp: PortalAppRow;
+
+  const recordSessionForUser = (
+    targetMap: Map<string, Set<string>>,
+    userId: string,
+    sessionId: string,
+  ) => {
+    let bucket = targetMap.get(userId);
+    if (!bucket) {
+      bucket = new Set<string>();
+      targetMap.set(userId, bucket);
+    }
+    bucket.add(sessionId);
+  };
 
   try {
     updatedApp = await database.transaction(async (tx) => {
@@ -1215,7 +1215,11 @@ export async function updatePortalApp(
         }
 
         const extGrantRows = await tx
-          .select({ userId: sessionAppGrants.userId })
+          .select({
+            id: sessionAppGrants.id,
+            userId: sessionAppGrants.userId,
+            sessionId: sessionAppGrants.sessionId,
+          })
           .from(sessionAppGrants)
           .innerJoin(user, eq(sessionAppGrants.userId, user.id))
           .where(
@@ -1226,9 +1230,74 @@ export async function updatePortalApp(
           );
         for (const row of extGrantRows) {
           audiencePurgedUserIds.add(row.userId);
+          recordSessionForUser(
+            audiencePurgedSessionsByUser,
+            row.userId,
+            row.sessionId,
+          );
         }
         for (const row of extUserAssignRows) {
           audiencePurgedUserIds.add(row.userId);
+        }
+
+        if (existing.oauthClientId) {
+          const extAccessRows = await tx
+            .select({
+              id: oauthAccessToken.id,
+              userId: oauthAccessToken.userId,
+            })
+            .from(oauthAccessToken)
+            .innerJoin(user, eq(oauthAccessToken.userId, user.id))
+            .where(
+              and(
+                eq(oauthAccessToken.clientId, existing.oauthClientId),
+                eq(user.userType, "external"),
+              ),
+            );
+          for (const row of extAccessRows) {
+            if (row.userId) audiencePurgedUserIds.add(row.userId);
+          }
+
+          const extRefreshRows = await tx
+            .select({
+              id: oauthRefreshToken.id,
+              userId: oauthRefreshToken.userId,
+            })
+            .from(oauthRefreshToken)
+            .innerJoin(user, eq(oauthRefreshToken.userId, user.id))
+            .where(
+              and(
+                eq(oauthRefreshToken.clientId, existing.oauthClientId),
+                eq(user.userType, "external"),
+              ),
+            );
+          for (const row of extRefreshRows) {
+            audiencePurgedUserIds.add(row.userId);
+          }
+
+          const extAccessIds = extAccessRows.map((row) => row.id);
+          if (extAccessIds.length > 0) {
+            await tx
+              .delete(oauthAccessToken)
+              .where(inArray(oauthAccessToken.id, extAccessIds))
+              .returning({ id: oauthAccessToken.id });
+          }
+
+          const extRefreshIds = extRefreshRows.map((row) => row.id);
+          if (extRefreshIds.length > 0) {
+            await tx
+              .delete(oauthRefreshToken)
+              .where(inArray(oauthRefreshToken.id, extRefreshIds))
+              .returning({ id: oauthRefreshToken.id });
+          }
+        }
+
+        const extGrantIds = extGrantRows.map((row) => row.id);
+        if (extGrantIds.length > 0) {
+          await tx
+            .delete(sessionAppGrants)
+            .where(inArray(sessionAppGrants.id, extGrantIds))
+            .returning({ id: sessionAppGrants.id });
         }
 
         const extUserAssignIds = extUserAssignRows.map((row) => row.id);
@@ -1255,11 +1324,15 @@ export async function updatePortalApp(
 
       if (isArchiving) {
         const grantUsers = await tx
-          .select({ userId: sessionAppGrants.userId })
+          .select({
+            userId: sessionAppGrants.userId,
+            sessionId: sessionAppGrants.sessionId,
+          })
           .from(sessionAppGrants)
           .where(eq(sessionAppGrants.appId, existing.id));
         for (const row of grantUsers) {
           archiveAffectedUserIds.add(row.userId);
+          recordSessionForUser(archiveSessionsByUser, row.userId, row.sessionId);
         }
 
         if (existing.oauthClientId) {
@@ -1373,7 +1446,7 @@ export async function updatePortalApp(
     throw err;
   }
 
-  // Run revocations & Back-Channel Logout AFTER transaction commit
+  // Run revocations & Back-Channel Logout AFTER transaction commit, passing pre-captured sessionIds so sid is preserved
   if (audienceDowngraded && audiencePurgedUserIds.size > 0) {
     const revocations = await runAppRevocations(
       Array.from(audiencePurgedUserIds),
@@ -1384,6 +1457,9 @@ export async function updatePortalApp(
           actorUserId: actor.id,
           reason: "audience_downgraded_to_internal",
           reqMeta,
+          preCapturedSessionIds: Array.from(
+            audiencePurgedSessionsByUser.get(userId) ?? [],
+          ),
         }),
       "app-audience-downgrade",
     );
@@ -1438,6 +1514,9 @@ export async function updatePortalApp(
           actorUserId: actor.id,
           reason: "app_archived",
           reqMeta,
+          preCapturedSessionIds: Array.from(
+            archiveSessionsByUser.get(userId) ?? [],
+          ),
         }),
       "app-archived",
     );
