@@ -8,6 +8,13 @@
       "when": 1798596794733,
       "tag": "0000_steady_miracleman",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1798619408379,
+      "tag": "0001_simple_zemo",
+      "breakpoints": true
     }
   ]
 }

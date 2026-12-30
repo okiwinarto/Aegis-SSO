@@ -52,6 +52,12 @@ import {
   isBlockedOAuthManagementPath,
   isSuccessfulAuthorizeCodeRedirect,
 } from "./oauth-return";
+import {
+  getAuthMethodForPath,
+  getAuthMethodSettings,
+  isAuthMethodEnabled,
+  resolveEffectiveAuthMethods,
+} from "./settings";
 
 const TWO_FACTOR_COOKIE_NAME = "two_factor";
 const TWO_FACTOR_COOKIE_MAX_AGE = 600;
@@ -466,6 +472,32 @@ function createAuthInstance() {
           throw new APIError("FORBIDDEN", {
             message: "Two-factor authentication is mandatory and cannot be disabled.",
           });
+        }
+
+        // Enforce Super Admin auth method toggles (Magic Link, Email OTP, Passkey, Google)
+        const gatedMethod = getAuthMethodForPath(path, {
+          paramId:
+            typeof ctx.params?.id === "string" ? ctx.params.id : undefined,
+          requestUrl: ctx.request?.url,
+        });
+        if (gatedMethod) {
+          const record = await getAuthMethodSettings();
+          const effective = resolveEffectiveAuthMethods(record.settings, env);
+          if (!isAuthMethodEnabled(gatedMethod, effective)) {
+            if (
+              ctx.request?.method === "GET" &&
+              (path === "/magic-link/verify" ||
+                path === "/callback/google" ||
+                path === "/callback/:id")
+            ) {
+              throw ctx.redirect("/login?error=method_disabled");
+            }
+            throw new APIError("FORBIDDEN", {
+              code: "AUTH_METHOD_DISABLED",
+              message:
+                "Metode masuk ini sedang dinonaktifkan oleh administrator.",
+            });
+          }
         }
 
         // Track initial TOTP enrollment BEFORE STRIP_TRUST_DEVICE_PATHS returns early

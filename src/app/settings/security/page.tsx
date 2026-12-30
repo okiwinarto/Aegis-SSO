@@ -14,7 +14,7 @@ import {
   session,
 } from "@/db/schema";
 import { getVerifiedSession } from "@/lib/auth/mfa-gate";
-import { getPublicAuthConfig } from "@/lib/auth/public-config";
+import { getPublicAuthConfigWithMethods } from "@/lib/auth/public-config";
 import { getEnv } from "@/lib/env";
 import { MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH } from "@/lib/invites/service";
 
@@ -104,7 +104,7 @@ export default async function SecuritySettingsPage() {
     (row) => row.providerId === "credential",
   );
   const googleRow = accountRows.find((row) => row.providerId === "google");
-  const { brandName } = getPublicAuthConfig();
+  const { brandName, authMethods } = await getPublicAuthConfigWithMethods();
 
   return (
     <div className="bg-editorial-canvas min-h-screen">
@@ -133,8 +133,8 @@ export default async function SecuritySettingsPage() {
               Keamanan Akun
             </h1>
             <p className="text-sm text-[var(--ink-muted)]">
-              Kelola kata sandi, Authenticator 2FA, Passkeys, tautan Google
-              cadangan, dan sesi perangkat aktif Anda.
+              Kelola kata sandi, Authenticator 2FA, dan sesi perangkat aktif
+              Anda.
             </p>
           </div>
         </div>
@@ -143,6 +143,8 @@ export default async function SecuritySettingsPage() {
           brandName={brandName}
           minPasswordLength={MIN_PASSWORD_LENGTH}
           maxPasswordLength={MAX_PASSWORD_LENGTH}
+          passkeyEnabled={authMethods.passkeyEnabled}
+          googleEnabled={authMethods.googleEnabled}
           user={{
             id: verified.user.id,
             name: verified.user.name,

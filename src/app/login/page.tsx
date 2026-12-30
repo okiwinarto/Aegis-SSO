@@ -4,7 +4,10 @@ import { AuthSplitShell } from "@/components/auth/auth-split-shell";
 import { LoginForm } from "@/components/auth/login-form";
 import { getVerifiedSession } from "@/lib/auth/mfa-gate";
 import { resolveLoginNextPath } from "@/lib/auth/oauth-return";
-import { firstSearchParam, getPublicAuthConfig } from "@/lib/auth/public-config";
+import {
+  firstSearchParam,
+  getPublicAuthConfigWithMethods,
+} from "@/lib/auth/public-config";
 
 export const dynamic = "force-dynamic";
 
@@ -28,6 +31,8 @@ function mapLoginError(code: string | null): string | null {
     case "invalid_token":
     case "EXPIRED_TOKEN":
       return "Tautan masuk tidak valid atau sudah kedaluwarsa. Silakan minta tautan baru.";
+    case "method_disabled":
+      return "Metode masuk tersebut sedang dinonaktifkan oleh administrator.";
     default:
       return null;
   }
@@ -57,14 +62,17 @@ export default async function LoginPage({
     redirect("/access-denied?reason=suspended");
   }
 
-  const { brandName, googleEnabled } = getPublicAuthConfig();
+  const { brandName, authMethods } = await getPublicAuthConfigWithMethods();
+  const loginDescription = authMethods.passkeyEnabled
+    ? "Pilih metode masuk utama Anda. Verifikasi Authenticator App tetap wajib pada login non-Passkey."
+    : "Masuk dengan akun terdaftar Anda. Verifikasi Authenticator App (TOTP) tetap wajib setelahnya.";
 
   return (
     <AuthSplitShell
       brandName={brandName}
       eyebrow="Autentikasi SSO"
       title="Masuk ke akun Anda"
-      description="Pilih metode masuk utama Anda. Verifikasi Authenticator App tetap wajib pada login non-Passkey."
+      description={loginDescription}
       footer={
         <p>
           Belum memiliki akun? Akses bersifat khusus undangan. Hubungi admin{" "}
@@ -75,7 +83,12 @@ export default async function LoginPage({
     >
       <LoginForm
         nextPath={safeNext}
-        googleEnabled={googleEnabled}
+        authMethods={{
+          magicLinkEnabled: authMethods.magicLinkEnabled,
+          emailOtpEnabled: authMethods.emailOtpEnabled,
+          passkeyEnabled: authMethods.passkeyEnabled,
+          googleEnabled: authMethods.googleEnabled,
+        }}
         initialError={initialError}
         activated={activated}
       />

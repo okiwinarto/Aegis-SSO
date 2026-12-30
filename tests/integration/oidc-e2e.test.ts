@@ -8,6 +8,7 @@ import {
   appGroupAssignments,
   appUserAssignments,
   auditLogs,
+  authSettings,
   groupMembers,
   groups,
   jwks,
@@ -42,6 +43,7 @@ interface MemoryStore {
   session_app_grants: Row[];
   jwks: Row[];
   audit_logs: Row[];
+  auth_settings: Row[];
   rate_limits: Row[];
 }
 
@@ -62,6 +64,7 @@ function createEmptyStore(): MemoryStore {
     session_app_grants: [],
     jwks: [],
     audit_logs: [],
+    auth_settings: [],
     rate_limits: [],
   };
 }
@@ -91,6 +94,7 @@ const TABLE_PROP_MAPS: Record<string, Map<string, string>> = {
   session_app_grants: getColumnPropMap(sessionAppGrants),
   jwks: getColumnPropMap(jwks),
   audit_logs: getColumnPropMap(auditLogs),
+  auth_settings: getColumnPropMap(authSettings),
   rate_limits: getColumnPropMap(rateLimit),
 };
 
@@ -951,6 +955,7 @@ const activeStore = vi.hoisted<MemoryStore>(() => ({
   session_app_grants: [],
   jwks: [],
   audit_logs: [],
+  auth_settings: [],
   rate_limits: [],
 }));
 
@@ -2537,6 +2542,42 @@ describe("Aegis end-to-end OIDC & security lifecycle", () => {
         }),
       );
       expect(blockedRes.status).toBe(403);
+
+      // Default auth_settings disable Passkey, Email OTP, and Google server-side
+      for (const disabledPath of [
+        "/passkey/generate-authenticate-options",
+        "/passkey/verify-authentication",
+        "/passkey/generate-register-options",
+        "/sign-in/email-otp",
+        "/email-otp/send-verification-otp",
+        "/sign-in/social",
+      ]) {
+        await expect(
+          beforeHook({
+            path: disabledPath,
+            request: new Request(`${APP_URL}/api/auth${disabledPath}`, {
+              method: "POST",
+            }),
+            headers: new Headers(),
+            context: makeBaseContext(),
+          } as never),
+        ).rejects.toMatchObject({ statusCode: 403 });
+      }
+
+      // Disabled Google callback GET redirects cleanly to /login?error=method_disabled
+      await expect(
+        beforeHook({
+          path: "/callback/:id",
+          params: { id: "google" },
+          request: new Request(`${APP_URL}/api/auth/callback/google?code=abc`, {
+            method: "GET",
+          }),
+          headers: new Headers(),
+          context: makeBaseContext(),
+          redirect: (url: string) =>
+            new APIError("FOUND", undefined, new Headers({ location: url })),
+        } as never),
+      ).rejects.toMatchObject({ statusCode: 302 });
     } finally {
       globalThis.__ssoOkiAuth = previousAuth;
     }

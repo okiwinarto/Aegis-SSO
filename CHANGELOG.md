@@ -2,6 +2,15 @@
 
 All notable changes to **Aegis** (formerly **SSO Oki**) are documented in this file using [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-30
+
+### Added
+- **Super Admin Login Method Settings (`src/db/schema/domain.ts`, `drizzle/0001_simple_zemo.sql`, `src/lib/auth/settings.ts`, `src/app/api/admin/auth-settings/route.ts`, `src/app/admin/settings/page.tsx`, `src/components/admin/auth-settings-console.tsx`)**: Added PostgreSQL-backed `auth_settings` table and Super-Admin-only **Pengaturan Login** tab allowing real-time enable/disable of **Magic Link** (default ON), **Kode OTP Email** (default OFF), **Passkey** (default OFF), and **Google Backup Login** (default OFF, gated on server env credentials), while keeping **Email & Password** permanently enabled to prevent Super Admin lockout.
+- **Audit Log Event (`admin.auth_settings.updated`)**: Records before/after login method toggle changes with actor attribution and Indonesian label in `/admin/audit-logs`.
+
+### Changed
+- **Real-Time Auth Gate & Dynamic UI (`src/lib/auth/index.ts`, `src/app/login/page.tsx`, `src/components/auth/login-form.tsx`, `src/app/settings/security/page.tsx`, `src/components/settings/security-console.tsx`)**: Enforced disabled auth methods in Better Auth `hooks.before` (`403 AUTH_METHOD_DISABLED` on API routes, `/login?error=method_disabled` on browser callbacks) and dynamically hid disabled methods (Passkey, Email OTP, Google) from `/login` and Passkey enrollment on `/settings/security` while still letting users delete previously enrolled passkeys.
+
 ## [1.1.1] - 2026-12-30
 
 ### Changed

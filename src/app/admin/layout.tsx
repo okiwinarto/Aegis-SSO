@@ -48,7 +48,7 @@ export default async function AdminLayout({
           </div>
         </header>
 
-        <AdminTabs />
+        <AdminTabs isSuperAdmin={isSuperAdmin} />
 
         <div>{children}</div>
       </main>

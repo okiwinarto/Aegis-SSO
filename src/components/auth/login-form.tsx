@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import {
   AlertCircle,
   CheckCircle2,
@@ -12,26 +12,29 @@ import {
   KeyRound,
   Loader2,
   Mail,
+  ShieldCheck,
 } from "lucide-react";
 import { authClient } from "@/lib/auth/client";
 import { PENDING_NEXT_STORAGE_KEY } from "@/lib/auth/redirects";
+import { TotpCodeInput } from "./totp-code-input";
 
 export { PENDING_NEXT_STORAGE_KEY };
 
-type LoginTab = "password" | "magic-link" | "passkey";
+type LoginTab = "password" | "magic-link" | "email-otp" | "passkey";
+
+export interface LoginAuthMethodFlags {
+  magicLinkEnabled: boolean;
+  emailOtpEnabled: boolean;
+  passkeyEnabled: boolean;
+  googleEnabled: boolean;
+}
 
 interface LoginFormProps {
   nextPath: string;
-  googleEnabled: boolean;
+  authMethods: LoginAuthMethodFlags;
   initialError?: string | null;
   activated?: boolean;
 }
-
-const TABS: Array<{ id: LoginTab; label: string }> = [
-  { id: "password", label: "Password" },
-  { id: "magic-link", label: "Magic Link" },
-  { id: "passkey", label: "Passkey" },
-];
 
 function savePendingNext(path: string) {
   try {
@@ -43,12 +46,32 @@ function savePendingNext(path: string) {
 
 export function LoginForm({
   nextPath,
-  googleEnabled,
+  authMethods,
   initialError = null,
   activated = false,
 }: LoginFormProps) {
   const router = useRouter();
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  const tabs = useMemo<Array<{ id: LoginTab; label: string }>>(() => {
+    const list: Array<{ id: LoginTab; label: string }> = [
+      { id: "password", label: "Password" },
+    ];
+    if (authMethods.magicLinkEnabled) {
+      list.push({ id: "magic-link", label: "Magic Link" });
+    }
+    if (authMethods.emailOtpEnabled) {
+      list.push({ id: "email-otp", label: "OTP Email" });
+    }
+    if (authMethods.passkeyEnabled) {
+      list.push({ id: "passkey", label: "Passkey" });
+    }
+    return list;
+  }, [
+    authMethods.magicLinkEnabled,
+    authMethods.emailOtpEnabled,
+    authMethods.passkeyEnabled,
+  ]);
 
   const [activeTab, setActiveTab] = useState<LoginTab>("password");
   const [email, setEmail] = useState("");
@@ -56,10 +79,16 @@ export function LoginForm({
   const [showPassword, setShowPassword] = useState(false);
 
   const [magicLinkSent, setMagicLinkSent] = useState(false);
+  const [otpSent, setOtpSent] = useState(false);
+  const [otpCode, setOtpCode] = useState("");
 
   const [loading, setLoading] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(initialError);
+
+  const effectiveTab: LoginTab = tabs.some((t) => t.id === activeTab)
+    ? activeTab
+    : "password";
 
   function switchTab(next: LoginTab) {
     setActiveTab(next);
@@ -71,13 +100,14 @@ export function LoginForm({
     event: KeyboardEvent<HTMLButtonElement>,
   ) {
     let nextIdx: number | null = null;
-    if (event.key === "ArrowRight") nextIdx = (idx + 1) % TABS.length;
-    if (event.key === "ArrowLeft") nextIdx = (idx - 1 + TABS.length) % TABS.length;
+    if (event.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
+    if (event.key === "ArrowLeft")
+      nextIdx = (idx - 1 + tabs.length) % tabs.length;
     if (event.key === "Home") nextIdx = 0;
-    if (event.key === "End") nextIdx = TABS.length - 1;
+    if (event.key === "End") nextIdx = tabs.length - 1;
     if (nextIdx !== null) {
       event.preventDefault();
-      const target = TABS[nextIdx];
+      const target = tabs[nextIdx];
       if (target) {
         switchTab(target.id);
         tabRefs.current[nextIdx]?.focus();
@@ -105,7 +135,10 @@ export function LoginForm({
       }
 
       const payload = result.data as
-        | { twoFactorRedirect?: boolean; user?: { twoFactorEnabled?: boolean | null } }
+        | {
+            twoFactorRedirect?: boolean;
+            user?: { twoFactorEnabled?: boolean | null };
+          }
         | null
         | undefined;
 
@@ -120,7 +153,6 @@ export function LoginForm({
       }
 
       if (nextPath.startsWith("/api/")) {
-        // Full-page navigation required so OIDC /oauth2/authorize 302 redirects are not intercepted by RSC fetch/CORS
         window.location.assign(nextPath);
         return;
       }
@@ -139,20 +171,121 @@ export function LoginForm({
     setLoading(true);
     savePendingNext(nextPath);
 
-    const normalizedEmail = email.trim().toLowerCase();
-
     try {
       const result = await authClient.signIn.magicLink({
-        email: normalizedEmail,
+        email: email.trim().toLowerCase(),
         callbackURL: nextPath,
       });
-      if (result.error && result.error.status === 429) {
-        setErrorMessage("Terlalu banyak permintaan. Tunggu satu menit lalu coba lagi.");
-        return;
+      if (result.error) {
+        if (result.error.status === 429) {
+          setErrorMessage(
+            "Terlalu banyak permintaan. Tunggu satu menit lalu coba lagi.",
+          );
+          return;
+        }
+        if (result.error.status === 403) {
+          setErrorMessage(
+            "Metode Magic Link sedang dinonaktifkan oleh administrator.",
+          );
+          return;
+        }
       }
       setMagicLinkSent(true);
     } catch {
       setErrorMessage("Gagal memproses permintaan. Silakan coba kembali.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleEmailOtpRequest(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setErrorMessage(null);
+    setLoading(true);
+    savePendingNext(nextPath);
+
+    try {
+      const result = await authClient.emailOtp.sendVerificationOtp({
+        email: email.trim().toLowerCase(),
+        type: "sign-in",
+      });
+      if (result.error) {
+        if (result.error.status === 429) {
+          setErrorMessage(
+            "Terlalu banyak permintaan. Tunggu satu menit lalu coba lagi.",
+          );
+          return;
+        }
+        if (result.error.status === 403) {
+          setErrorMessage(
+            "Metode OTP Email sedang dinonaktifkan oleh administrator.",
+          );
+          return;
+        }
+      }
+      setOtpSent(true);
+      setOtpCode("");
+    } catch {
+      setErrorMessage("Gagal mengirim kode OTP. Silakan coba kembali.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleEmailOtpVerify(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (otpCode.length !== 6) {
+      setErrorMessage("Masukkan 6 digit kode OTP dari email Anda.");
+      return;
+    }
+
+    setErrorMessage(null);
+    setLoading(true);
+    savePendingNext(nextPath);
+
+    try {
+      const result = await authClient.signIn.emailOtp({
+        email: email.trim().toLowerCase(),
+        otp: otpCode,
+      });
+
+      if (result.error) {
+        if (result.error.status === 403) {
+          setErrorMessage(
+            "Metode OTP Email sedang dinonaktifkan oleh administrator atau akun tidak aktif.",
+          );
+          return;
+        }
+        setErrorMessage("Kode OTP tidak valid atau sudah kedaluwarsa.");
+        return;
+      }
+
+      const payload = result.data as
+        | {
+            twoFactorRedirect?: boolean;
+            user?: { twoFactorEnabled?: boolean | null };
+          }
+        | null
+        | undefined;
+
+      if (payload?.twoFactorRedirect) {
+        router.push(`/login/verify-2fa?next=${encodeURIComponent(nextPath)}`);
+        return;
+      }
+
+      if (payload?.user?.twoFactorEnabled !== true) {
+        router.push(`/setup-mfa?next=${encodeURIComponent(nextPath)}`);
+        return;
+      }
+
+      if (nextPath.startsWith("/api/")) {
+        window.location.assign(nextPath);
+        return;
+      }
+      router.push(nextPath);
+      router.refresh();
+    } catch {
+      setErrorMessage("Gagal memverifikasi kode OTP. Silakan coba lagi.");
     } finally {
       setLoading(false);
     }
@@ -166,6 +299,12 @@ export function LoginForm({
     try {
       const result = await authClient.signIn.passkey();
       if (result.error) {
+        if (result.error.status === 403) {
+          setErrorMessage(
+            "Metode Passkey sedang dinonaktifkan oleh administrator.",
+          );
+          return;
+        }
         setErrorMessage(
           "Autentikasi Passkey dibatalkan atau perangkat belum terdaftar.",
         );
@@ -199,7 +338,9 @@ export function LoginForm({
       });
       if (result.error) {
         setErrorMessage(
-          "Login Google hanya tersedia untuk email terdaftar yang sama persis.",
+          result.error.status === 403
+            ? "Login Google sedang dinonaktifkan oleh administrator."
+            : "Login Google hanya tersedia untuk email terdaftar yang sama persis.",
         );
         setGoogleLoading(false);
       }
@@ -213,6 +354,13 @@ export function LoginForm({
     nextPath && nextPath !== "/portal"
       ? `/forgot-password?next=${encodeURIComponent(nextPath)}`
       : "/forgot-password";
+
+  const tabGridClass =
+    tabs.length === 2
+      ? "grid-cols-2"
+      : tabs.length === 3
+        ? "grid-cols-3"
+        : "grid-cols-2 sm:grid-cols-4";
 
   return (
     <div className="space-y-5">
@@ -242,44 +390,46 @@ export function LoginForm({
         </div>
       ) : null}
 
-      <div
-        role="tablist"
-        aria-label="Metode masuk"
-        className="grid grid-cols-3 gap-1 rounded-xl border border-[var(--border)] bg-[var(--surface-subtle)] p-1"
-      >
-        {TABS.map((tab, idx) => {
-          const selected = activeTab === tab.id;
-          return (
-            <button
-              key={tab.id}
-              ref={(el) => {
-                tabRefs.current[idx] = el;
-              }}
-              type="button"
-              role="tab"
-              id={`tab-${tab.id}`}
-              aria-selected={selected}
-              aria-controls={`panel-${tab.id}`}
-              tabIndex={selected ? 0 : -1}
-              onClick={() => switchTab(tab.id)}
-              onKeyDown={(e) => handleTabKeyDown(idx, e)}
-              className={`rounded-lg px-2 py-2 text-xs font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] sm:text-[13px] cursor-pointer ${
-                selected
-                  ? "bg-[var(--surface)] text-[var(--ink)] shadow-xs border border-[var(--border)]"
-                  : "text-[var(--ink-muted)] hover:text-[var(--ink)] border border-transparent"
-              }`}
-            >
-              {tab.label}
-            </button>
-          );
-        })}
-      </div>
+      {tabs.length > 1 ? (
+        <div
+          role="tablist"
+          aria-label="Metode masuk"
+          className={`grid ${tabGridClass} gap-1 rounded-xl border border-[var(--border)] bg-[var(--surface-subtle)] p-1`}
+        >
+          {tabs.map((tab, idx) => {
+            const selected = effectiveTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                ref={(el) => {
+                  tabRefs.current[idx] = el;
+                }}
+                type="button"
+                role="tab"
+                id={`tab-${tab.id}`}
+                aria-selected={selected}
+                aria-controls={`panel-${tab.id}`}
+                tabIndex={selected ? 0 : -1}
+                onClick={() => switchTab(tab.id)}
+                onKeyDown={(e) => handleTabKeyDown(idx, e)}
+                className={`rounded-lg px-2 py-2 text-xs font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] sm:text-[13px] cursor-pointer ${
+                  selected
+                    ? "border border-[var(--border)] bg-[var(--surface)] text-[var(--ink)] shadow-xs"
+                    : "border border-transparent text-[var(--ink-muted)] hover:text-[var(--ink)]"
+                }`}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
 
-      {activeTab === "password" ? (
+      {effectiveTab === "password" ? (
         <form
           id="panel-password"
-          role="tabpanel"
-          aria-labelledby="tab-password"
+          role={tabs.length > 1 ? "tabpanel" : undefined}
+          aria-labelledby={tabs.length > 1 ? "tab-password" : undefined}
           onSubmit={handlePasswordSubmit}
           className="space-y-4"
         >
@@ -364,7 +514,7 @@ export function LoginForm({
         </form>
       ) : null}
 
-      {activeTab === "magic-link" ? (
+      {effectiveTab === "magic-link" && authMethods.magicLinkEnabled ? (
         <div
           id="panel-magic-link"
           role="tabpanel"
@@ -441,7 +591,99 @@ export function LoginForm({
         </div>
       ) : null}
 
-      {activeTab === "passkey" ? (
+      {effectiveTab === "email-otp" && authMethods.emailOtpEnabled ? (
+        <div
+          id="panel-email-otp"
+          role="tabpanel"
+          aria-labelledby="tab-email-otp"
+          className="space-y-4"
+        >
+          {otpSent ? (
+            <form onSubmit={handleEmailOtpVerify} className="space-y-4">
+              <div
+                role="status"
+                className="rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--ink-muted)]"
+              >
+                Jika email terdaftar dan aktif, kode OTP 6 digit telah dikirim.
+                Setelah OTP valid, Anda tetap diminta verifikasi TOTP.
+              </div>
+              <div className="space-y-2">
+                <label className="block text-sm font-medium text-[var(--ink)]">
+                  Kode OTP Email
+                </label>
+                <TotpCodeInput
+                  value={otpCode}
+                  onChange={setOtpCode}
+                  disabled={loading}
+                  idPrefix="email-otp"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={loading || otpCode.length !== 6}
+                className="sso-btn-primary w-full"
+              >
+                {loading ? (
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                ) : (
+                  <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+                )}
+                <span>Verifikasi Kode OTP</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setOtpSent(false);
+                  setOtpCode("");
+                }}
+                className="w-full text-center text-xs font-medium text-[var(--ink-muted)] hover:text-[var(--ink)] cursor-pointer"
+              >
+                Ganti email atau kirim ulang kode
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={handleEmailOtpRequest} className="space-y-4">
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="email-otp-address"
+                  className="block text-sm font-medium text-[var(--ink)]"
+                >
+                  Email Terdaftar
+                </label>
+                <input
+                  id="email-otp-address"
+                  name="email"
+                  type="email"
+                  autoComplete="email"
+                  required
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="nama@domain.id"
+                  className="sso-input"
+                />
+              </div>
+              <p className="text-xs leading-relaxed text-[var(--ink-muted)]">
+                Kami akan mengirim kode OTP 6 digit ke kotak masuk Anda.
+                Verifikasi Authenticator App (TOTP) tetap wajib setelahnya.
+              </p>
+              <button
+                type="submit"
+                disabled={loading || googleLoading}
+                className="sso-btn-primary w-full"
+              >
+                {loading ? (
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Mail className="h-4 w-4" aria-hidden="true" />
+                )}
+                <span>Kirim Kode OTP</span>
+              </button>
+            </form>
+          )}
+        </div>
+      ) : null}
+
+      {effectiveTab === "passkey" && authMethods.passkeyEnabled ? (
         <div
           id="panel-passkey"
           role="tabpanel"
@@ -483,7 +725,7 @@ export function LoginForm({
         </div>
       ) : null}
 
-      {googleEnabled ? (
+      {authMethods.googleEnabled ? (
         <div className="space-y-4 pt-1">
           <div className="relative flex items-center">
             <div className="flex-grow border-t border-[var(--border)]" />

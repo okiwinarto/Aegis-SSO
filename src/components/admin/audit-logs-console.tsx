@@ -98,6 +98,7 @@ const KNOWN_EVENT_TYPES = [
   "admin.group.created",
   "admin.group.updated",
   "admin.group.deleted",
+  "admin.auth_settings.updated",
 ] as const;
 
 const EVENT_TYPE_LABELS: Record<string, string> = {
@@ -139,6 +140,7 @@ const EVENT_TYPE_LABELS: Record<string, string> = {
   "admin.group.created": "Grup dibuat",
   "admin.group.updated": "Grup diperbarui",
   "admin.group.deleted": "Grup dihapus",
+  "admin.auth_settings.updated": "Pengaturan metode login diubah",
 };
 
 interface ActiveFilters {

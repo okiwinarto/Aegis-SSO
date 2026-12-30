@@ -2,7 +2,13 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { AppWindow, FileText, Users, UsersRound } from "lucide-react";
+import {
+  AppWindow,
+  FileText,
+  SlidersHorizontal,
+  Users,
+  UsersRound,
+} from "lucide-react";
 
 const ADMIN_TABS = [
   {
@@ -13,6 +19,7 @@ const ADMIN_TABS = [
       path === "/admin/users" ||
       path.startsWith("/admin/users/"),
     icon: Users,
+    superAdminOnly: false,
   },
   {
     href: "/admin/groups",
@@ -20,6 +27,7 @@ const ADMIN_TABS = [
     match: (path: string) =>
       path === "/admin/groups" || path.startsWith("/admin/groups/"),
     icon: UsersRound,
+    superAdminOnly: false,
   },
   {
     href: "/admin/apps",
@@ -27,6 +35,7 @@ const ADMIN_TABS = [
     match: (path: string) =>
       path === "/admin/apps" || path.startsWith("/admin/apps/"),
     icon: AppWindow,
+    superAdminOnly: false,
   },
   {
     href: "/admin/audit-logs",
@@ -34,18 +43,30 @@ const ADMIN_TABS = [
     match: (path: string) =>
       path === "/admin/audit-logs" || path.startsWith("/admin/audit-logs/"),
     icon: FileText,
+    superAdminOnly: false,
+  },
+  {
+    href: "/admin/settings",
+    label: "Pengaturan Login",
+    match: (path: string) =>
+      path === "/admin/settings" || path.startsWith("/admin/settings/"),
+    icon: SlidersHorizontal,
+    superAdminOnly: true,
   },
 ] as const;
 
-export function AdminTabs() {
+export function AdminTabs({ isSuperAdmin = false }: { isSuperAdmin?: boolean }) {
   const pathname = usePathname() ?? "";
+  const visibleTabs = ADMIN_TABS.filter(
+    (tab) => !tab.superAdminOnly || isSuperAdmin,
+  );
 
   return (
     <nav
       aria-label="Navigasi panel admin"
       className="flex gap-1 overflow-x-auto rounded-xl border border-[var(--border)] bg-[var(--surface)] p-1.5"
     >
-      {ADMIN_TABS.map((tab) => {
+      {visibleTabs.map((tab) => {
         const active = tab.match(pathname);
         const Icon = tab.icon;
         return (

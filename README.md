@@ -6,7 +6,7 @@ Designed to run identically on **VPS Docker** (`NEXT_OUTPUT_STANDALONE=true`, no
 
 ## Version
 
-- Current release: `v1.1.1` (see [CHANGELOG.md](CHANGELOG.md))
+- Current release: `v1.2.0` (see [CHANGELOG.md](CHANGELOG.md))
 
 ## Overview & Architecture
 
@@ -23,6 +23,7 @@ Designed to run identically on **VPS Docker** (`NEXT_OUTPUT_STANDALONE=true`, no
   - Groups (`/admin/groups`) with member management and instant revocation impact.
   - Apps & OIDC clients (`/admin/apps`, `/admin/apps/[id]`, `/admin/apps/[id]/access`) with one-time `client_secret` modal, secret rotation, SSRF/HTTPS URI validation, and per-app role matrix.
   - Audit logs (`/admin/audit-logs`) with redacted metadata, search, and outcome/event filtering.
+  - Login Method Settings (`/admin/settings`, Super Admin only) to enable/disable Magic Link (default ON), Email OTP, Passkey, and Google Backup Login (all default OFF) in real time with mandatory Password anti-lockout protection.
 - **AI Integration Kit (`/admin/apps/[id]/integration`)**: Generates app-specific `.env` templates, PKCE S256 confidential client snippets, optional introspection/back-channel logout snippets, and ready-to-paste AI prompts for **Laravel**, **Next.js / Node.js**, and **Golang**.
 - **Granular Session Revocation**: Revokes `oauth_access_token`, `oauth_refresh_token`, and `session_app_grants` atomically on role change, group removal, app unassignment, or suspension, plus optional OIDC back-channel logout fan-out.
 - **Health Check**: `GET /api/health` runs `SELECT 1` against PostgreSQL and returns `200 { "status": "ok", "db": "connected" }` or `503 { "status": "error" }` with zero internal error leakage.

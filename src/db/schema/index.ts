@@ -22,6 +22,7 @@ import type {
   appGroupAssignments,
   appUserAssignments,
   auditLogs,
+  authSettings,
   groupMembers,
   groups,
   portalApps,
@@ -58,3 +59,4 @@ export type AppGroupAssignmentRow = typeof appGroupAssignments.$inferSelect;
 export type SessionAppGrantRow = typeof sessionAppGrants.$inferSelect;
 export type AuditLogRow = typeof auditLogs.$inferSelect;
 export type NewAuditLogRow = typeof auditLogs.$inferInsert;
+export type AuthSettingsRow = typeof authSettings.$inferSelect;

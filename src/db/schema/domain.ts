@@ -204,3 +204,17 @@ export const auditLogs = pgTable(
     index("audit_logs_app_id_idx").on(table.appId),
   ],
 );
+
+export const authSettings = pgTable("auth_settings", {
+  id: text("id").primaryKey(),
+  magicLinkEnabled: boolean("magic_link_enabled").default(true).notNull(),
+  emailOtpEnabled: boolean("email_otp_enabled").default(false).notNull(),
+  passkeyEnabled: boolean("passkey_enabled").default(false).notNull(),
+  googleEnabled: boolean("google_enabled").default(false).notNull(),
+  updatedByUserId: text("updated_by_user_id").references(() => user.id, {
+    onDelete: "set null",
+  }),
+  updatedAt: timestamp("updated_at", { withTimezone: true })
+    .defaultNow()
+    .notNull(),
+});

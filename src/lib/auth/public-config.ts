@@ -1,8 +1,18 @@
 import { getEnv } from "@/lib/env";
+import {
+  DEFAULT_AUTH_METHOD_SETTINGS,
+  getAuthMethodSettings,
+  resolveEffectiveAuthMethods,
+  type EffectiveAuthMethods,
+} from "./settings";
 
 export interface PublicAuthConfig {
   brandName: string;
   googleEnabled: boolean;
+}
+
+export interface PublicAuthConfigWithMethods extends PublicAuthConfig {
+  authMethods: EffectiveAuthMethods;
 }
 
 export function getPublicAuthConfig(): PublicAuthConfig {
@@ -18,6 +28,36 @@ export function getPublicAuthConfig(): PublicAuthConfig {
       googleEnabled: false,
     };
   }
+}
+
+export async function getPublicAuthConfigWithMethods(): Promise<PublicAuthConfigWithMethods> {
+  const base = getPublicAuthConfig();
+  let envForGoogle: { GOOGLE_CLIENT_ID?: string; GOOGLE_CLIENT_SECRET?: string } =
+    {};
+  try {
+    const env = getEnv();
+    envForGoogle = {
+      GOOGLE_CLIENT_ID: env.GOOGLE_CLIENT_ID,
+      GOOGLE_CLIENT_SECRET: env.GOOGLE_CLIENT_SECRET,
+    };
+  } catch {
+    envForGoogle = {};
+  }
+
+  let stored = DEFAULT_AUTH_METHOD_SETTINGS;
+  try {
+    const record = await getAuthMethodSettings();
+    stored = record.settings;
+  } catch {
+    stored = DEFAULT_AUTH_METHOD_SETTINGS;
+  }
+
+  const authMethods = resolveEffectiveAuthMethods(stored, envForGoogle);
+  return {
+    brandName: base.brandName,
+    googleEnabled: authMethods.googleEnabled,
+    authMethods,
+  };
 }
 
 export function firstSearchParam(

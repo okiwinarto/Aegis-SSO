@@ -59,6 +59,8 @@ export interface SecurityConsoleProps {
   brandName: string;
   minPasswordLength: number;
   maxPasswordLength: number;
+  passkeyEnabled?: boolean;
+  googleEnabled?: boolean;
   user: {
     id: string;
     name: string;
@@ -137,6 +139,8 @@ export function SecurityConsole({
   brandName,
   minPasswordLength,
   maxPasswordLength,
+  passkeyEnabled = false,
+  googleEnabled = false,
   user,
   groups,
   hasPasswordAccount,
@@ -1286,118 +1290,130 @@ export function SecurityConsole({
           )}
 
           {/* 4. Same-Email Google Backup Status */}
-          <div className="mt-auto space-y-3 border-t border-[var(--border)] pt-5">
-            <div className="flex items-center justify-between gap-2">
-              <p className="text-sm font-bold tracking-tight text-[var(--ink)]">
-                Tautan Google Backup
-              </p>
-              <span
-                className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
-                  googleAccount
-                    ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)]"
-                    : "border-[var(--border)] bg-[var(--surface-subtle)] text-[var(--ink-subtle)]"
-                }`}
-              >
-                {googleAccount ? "Terhubung" : "Belum Terhubung"}
-              </span>
-            </div>
-
-            {googleNotice ? (
-              <StatusBanner tone={googleNotice.tone} message={googleNotice.message} />
-            ) : null}
-
-            {googleAccount ? (
-              <div className="flex flex-col gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface-subtle)] p-3.5 sm:flex-row sm:items-center sm:justify-between">
-                <div className="min-w-0 space-y-0.5 text-xs">
-                  <p className="truncate font-medium text-[var(--ink)]">
-                    Google ({user.email})
-                  </p>
-                  <p className="text-[var(--ink-subtle)]">
-                    Hanya menerima email yang sama persis · Tetap wajib 2FA.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  disabled={googleLoading || !hasPasswordAccount}
-                  onClick={handleUnlinkGoogle}
-                  className="sso-btn-secondary shrink-0 text-xs"
+          {googleEnabled || googleAccount ? (
+            <div className="mt-auto space-y-3 border-t border-[var(--border)] pt-5">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-sm font-bold tracking-tight text-[var(--ink)]">
+                  Tautan Google Backup
+                </p>
+                <span
+                  className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
+                    googleAccount
+                      ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                      : "border-[var(--border)] bg-[var(--surface-subtle)] text-[var(--ink-subtle)]"
+                  }`}
                 >
-                  {googleLoading ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                  ) : (
-                    <Unlink className="h-3.5 w-3.5" aria-hidden="true" />
-                  )}
-                  <span>Putuskan</span>
-                </button>
+                  {googleAccount
+                    ? googleEnabled
+                      ? "Terhubung"
+                      : "Terhubung (Login Nonaktif)"
+                    : "Belum Terhubung"}
+                </span>
               </div>
-            ) : (
-              <p className="text-xs leading-relaxed text-[var(--ink-muted)]">
-                Google hanya dapat dipakai sebagai cadangan masuk bila alamat
-                email Google sama persis dengan <strong>{user.email}</strong>.
-                Menautkan alamat Gmail berbeda tidak diizinkan.
-              </p>
-            )}
-          </div>
+
+              {googleNotice ? (
+                <StatusBanner tone={googleNotice.tone} message={googleNotice.message} />
+              ) : null}
+
+              {googleAccount ? (
+                <div className="flex flex-col gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface-subtle)] p-3.5 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="min-w-0 space-y-0.5 text-xs">
+                    <p className="truncate font-medium text-[var(--ink)]">
+                      Google ({user.email})
+                    </p>
+                    <p className="text-[var(--ink-subtle)]">
+                      {googleEnabled
+                        ? "Hanya menerima email yang sama persis · Tetap wajib 2FA."
+                        : "Login Google sedang dinonaktifkan oleh administrator."}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={googleLoading || !hasPasswordAccount}
+                    onClick={handleUnlinkGoogle}
+                    className="sso-btn-secondary shrink-0 text-xs"
+                  >
+                    {googleLoading ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Unlink className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                    <span>Putuskan</span>
+                  </button>
+                </div>
+              ) : (
+                <p className="text-xs leading-relaxed text-[var(--ink-muted)]">
+                  Google hanya dapat dipakai sebagai cadangan masuk bila alamat
+                  email Google sama persis dengan <strong>{user.email}</strong>.
+                  Menautkan alamat Gmail berbeda tidak diizinkan.
+                </p>
+              )}
+            </div>
+          ) : null}
         </section>
       </div>
 
       {/* 5. Passkeys */}
-      <section className="editorial-card space-y-5 rounded-2xl p-6 sm:p-7">
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <div className="space-y-1">
-            <div className="flex items-center gap-2">
-              <Fingerprint
-                className="h-5 w-5 text-[var(--accent)]"
-                aria-hidden="true"
-              />
-              <h2 className="text-base font-bold tracking-tight text-[var(--ink)]">
-                Passkeys (Sidik Jari / Wajah / Kunci Keamanan)
-              </h2>
+      {passkeyEnabled || passkeys.length > 0 ? (
+        <section className="editorial-card space-y-5 rounded-2xl p-6 sm:p-7">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2">
+                <Fingerprint
+                  className="h-5 w-5 text-[var(--accent)]"
+                  aria-hidden="true"
+                />
+                <h2 className="text-base font-bold tracking-tight text-[var(--ink)]">
+                  Passkeys (Sidik Jari / Wajah / Kunci Keamanan)
+                </h2>
+              </div>
+              <p className="text-xs leading-relaxed text-[var(--ink-muted)]">
+                {passkeyEnabled
+                  ? "Passkey mempercepat login berikutnya di perangkat tepercaya tanpa memasukkan kata sandi."
+                  : "Login Passkey sedang dinonaktifkan oleh administrator. Anda tetap dapat menghapus perangkat yang sebelumnya terdaftar."}
+              </p>
             </div>
-            <p className="text-xs leading-relaxed text-[var(--ink-muted)]">
-              Passkey mempercepat login berikutnya di perangkat tepercaya tanpa
-              memasukkan kata sandi.
-            </p>
           </div>
-        </div>
 
-        {passkeyNotice ? (
-          <StatusBanner tone={passkeyNotice.tone} message={passkeyNotice.message} />
-        ) : null}
+          {passkeyNotice ? (
+            <StatusBanner tone={passkeyNotice.tone} message={passkeyNotice.message} />
+          ) : null}
 
-        <form
-          onSubmit={handleAddPasskey}
-          className="flex flex-col gap-2.5 sm:flex-row sm:items-center"
-        >
-          <input
-            type="text"
-            value={newPasskeyName}
-            onChange={(e) => setNewPasskeyName(e.target.value)}
-            placeholder="Label perangkat (mis. MacBook Kantor, HP Utama)"
-            maxLength={80}
-            aria-label="Nama label passkey baru"
-            className="sso-input text-sm sm:max-w-md"
-          />
-          <button
-            type="submit"
-            disabled={passkeyLoading}
-            className="sso-btn-primary shrink-0"
-          >
-            {passkeyLoading ? (
-              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-            ) : (
-              <Plus className="h-4 w-4" aria-hidden="true" />
-            )}
-            <span>Tambah Passkey</span>
-          </button>
-        </form>
+          {passkeyEnabled ? (
+            <form
+              onSubmit={handleAddPasskey}
+              className="flex flex-col gap-2.5 sm:flex-row sm:items-center"
+            >
+              <input
+                type="text"
+                value={newPasskeyName}
+                onChange={(e) => setNewPasskeyName(e.target.value)}
+                placeholder="Label perangkat (mis. MacBook Kantor, HP Utama)"
+                maxLength={80}
+                aria-label="Nama label passkey baru"
+                className="sso-input text-sm sm:max-w-md"
+              />
+              <button
+                type="submit"
+                disabled={passkeyLoading}
+                className="sso-btn-primary shrink-0"
+              >
+                {passkeyLoading ? (
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Plus className="h-4 w-4" aria-hidden="true" />
+                )}
+                <span>Tambah Passkey</span>
+              </button>
+            </form>
+          ) : null}
 
-        {passkeys.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--surface-subtle)] p-5 text-center text-xs text-[var(--ink-muted)]">
-            Belum ada Passkey terdaftar. Tambahkan satu untuk login lebih cepat
-            menggunakan biometrik perangkat.
-          </div>
-        ) : (
+          {passkeys.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--surface-subtle)] p-5 text-center text-xs text-[var(--ink-muted)]">
+              Belum ada Passkey terdaftar. Tambahkan satu untuk login lebih cepat
+              menggunakan biometrik perangkat.
+            </div>
+          ) : (
           <ul className="divide-y divide-[var(--border)] rounded-xl border border-[var(--border)]">
             {passkeys.map((pk) => {
               const isEditing = editingPasskeyId === pk.id;
@@ -1490,7 +1506,8 @@ export function SecurityConsole({
             })}
           </ul>
         )}
-      </section>
+        </section>
+      ) : null}
 
       {/* 6. Active Sessions & Global Sign Out */}
       <section className="editorial-card space-y-5 rounded-2xl p-6 sm:p-7">
