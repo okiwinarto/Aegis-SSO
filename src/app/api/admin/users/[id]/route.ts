@@ -162,7 +162,7 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
             ) {
               if (typeof tx.execute === "function") {
                 await tx.execute(
-                  sql`select pg_advisory_xact_lock(hashtext('sso_oki:super_admin_guard'))`,
+                  sql`select pg_advisory_xact_lock(hashtext('aegis:super_admin_guard'))`,
                 );
               }
               const activeSuperAdmins = await tx
@@ -407,7 +407,7 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
         ) {
           if (typeof tx.execute === "function") {
             await tx.execute(
-              sql`select pg_advisory_xact_lock(hashtext('sso_oki:super_admin_guard'))`,
+              sql`select pg_advisory_xact_lock(hashtext('aegis:super_admin_guard'))`,
             );
           }
           const activeSuperAdmins = await tx

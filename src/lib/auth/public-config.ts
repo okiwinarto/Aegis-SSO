@@ -14,7 +14,7 @@ export function getPublicAuthConfig(): PublicAuthConfig {
     };
   } catch {
     return {
-      brandName: process.env.SSO_BRAND_NAME?.trim() || "SSO Oki",
+      brandName: process.env.SSO_BRAND_NAME?.trim() || "Aegis",
       googleEnabled: false,
     };
   }

@@ -12,16 +12,16 @@ const mockGetEnv = vi.hoisted(() =>
     APP_URL: "https://sso.oki.local",
     DATABASE_URL: "postgres://user:pass@localhost:5432/test",
     BETTER_AUTH_SECRET: "a".repeat(32),
-    SSO_BRAND_NAME: "SSO Oki",
+    SSO_BRAND_NAME: "Aegis",
     ACCESS_TOKEN_TTL_SECONDS: 900,
     SESSION_IDLE_SECONDS: 86400,
     SESSION_MAX_AGE_SECONDS: 604800,
     MAIL_TRANSPORT: "smtp",
-    MAIL_FROM: "SSO Oki <noreply@sso.oki.local>",
+    MAIL_FROM: "Aegis <noreply@aegis.local>",
     SMTP_PORT: 587,
     SMTP_SECURE: false,
     RP_ID: "sso.oki.local",
-    RP_NAME: "SSO Oki",
+    RP_NAME: "Aegis",
   })),
 );
 
@@ -291,6 +291,6 @@ describe("next.config.ts security headers", () => {
 
 describe("shared theme storage key", () => {
   it("exports THEME_STORAGE_KEY from a non-client module for SSR init script", () => {
-    expect(THEME_STORAGE_KEY).toBe("sso-oki-theme");
+    expect(THEME_STORAGE_KEY).toBe("aegis-theme");
   });
 });

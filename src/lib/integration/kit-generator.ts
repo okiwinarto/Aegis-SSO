@@ -654,7 +654,7 @@ export function generateIntegrationKit(
       claim: "sub",
       type: "string",
       description:
-        "Identifier unik permanen pengguna di SSO Oki. Simpan sebagai kolom sso_sub pada tabel pengguna lokal.",
+        "Identifier unik permanen pengguna di Aegis. Simpan sebagai kolom sso_sub pada tabel pengguna lokal.",
       example: "usr_01j8x2k9m4n5p6q7",
     },
     {

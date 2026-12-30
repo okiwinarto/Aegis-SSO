@@ -418,7 +418,7 @@ export function SecurityConsole({
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
     anchor.href = url;
-    anchor.download = `sso-oki-backup-codes${suffix}.txt`;
+    anchor.download = `aegis-backup-codes${suffix}.txt`;
     document.body.appendChild(anchor);
     anchor.click();
     anchor.remove();

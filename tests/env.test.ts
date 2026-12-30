@@ -18,7 +18,7 @@ describe("parseEnv", () => {
     expect(env.APP_URL).toBe("https://sso.oki.id");
     expect(env.DATABASE_URL).toBe(BASE_ENV.DATABASE_URL);
     expect(env.BETTER_AUTH_SECRET).toBe(BASE_ENV.BETTER_AUTH_SECRET);
-    expect(env.SSO_BRAND_NAME).toBe("SSO Oki");
+    expect(env.SSO_BRAND_NAME).toBe("Aegis");
     expect(env.ACCESS_TOKEN_TTL_SECONDS).toBe(900);
     expect(env.SESSION_IDLE_SECONDS).toBe(86400);
     expect(env.SESSION_MAX_AGE_SECONDS).toBe(604800);
@@ -26,7 +26,7 @@ describe("parseEnv", () => {
     expect(env.SMTP_PORT).toBe(587);
     expect(env.SMTP_SECURE).toBe(false);
     expect(env.RP_ID).toBe("sso.oki.id");
-    expect(env.RP_NAME).toBe("SSO Oki");
+    expect(env.RP_NAME).toBe("Aegis");
   });
 
   it("coerces numeric TTLs and booleans and strips trailing slash on APP_URL", () => {

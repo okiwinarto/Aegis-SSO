@@ -1262,7 +1262,7 @@ describe("GET /api/admin/audit-logs", () => {
     sharedDbRef.current = createInMemoryDb(activeStore);
     mockGetEnv.mockReturnValue({
       APP_URL,
-      SSO_BRAND_NAME: "SSO Oki",
+      SSO_BRAND_NAME: "Aegis",
       NODE_ENV: "production",
       BETTER_AUTH_SECRET: "test-secret-must-be-at-least-32-characters-long",
       SESSION_MAX_AGE_SECONDS: 604_800,
@@ -1585,13 +1585,13 @@ describe("GET /api/admin/audit-logs", () => {
   });
 });
 
-describe("SSO Oki end-to-end OIDC & security lifecycle", () => {
+describe("Aegis end-to-end OIDC & security lifecycle", () => {
   beforeEach(() => {
     resetStore(activeStore);
     sharedDbRef.current = createInMemoryDb(activeStore);
     mockGetEnv.mockReturnValue({
       APP_URL,
-      SSO_BRAND_NAME: "SSO Oki",
+      SSO_BRAND_NAME: "Aegis",
       NODE_ENV: "production",
       BETTER_AUTH_SECRET: "test-secret-must-be-at-least-32-characters-long",
       SESSION_MAX_AGE_SECONDS: 604_800,
@@ -2069,19 +2069,19 @@ describe("SSO Oki end-to-end OIDC & security lifecycle", () => {
     globalThis.__ssoOkiAuth = undefined;
     mockGetEnv.mockReturnValue({
       APP_URL,
-      SSO_BRAND_NAME: "SSO Oki",
+      SSO_BRAND_NAME: "Aegis",
       NODE_ENV: "production",
       BETTER_AUTH_SECRET: "test-secret-must-be-at-least-32-characters-long",
       ACCESS_TOKEN_TTL_SECONDS: 900,
       SESSION_IDLE_SECONDS: 86_400,
       SESSION_MAX_AGE_SECONDS: 604_800,
       MAIL_TRANSPORT: "smtp",
-      MAIL_FROM: "SSO Oki <noreply@sso.oki.test>",
+      MAIL_FROM: "Aegis <noreply@aegis.test>",
       SMTP_HOST: "smtp.hostinger.com",
       SMTP_PORT: 465,
       SMTP_SECURE: true,
       RP_ID: "sso.oki.test",
-      RP_NAME: "SSO Oki",
+      RP_NAME: "Aegis",
     });
 
     try {

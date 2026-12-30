@@ -56,7 +56,7 @@ const rawEnvSchema = z
     ),
     SSO_BRAND_NAME: z.preprocess(
       emptyToUndefined,
-      z.string().min(1).default("SSO Oki"),
+      z.string().min(1).default("Aegis"),
     ),
     ACCESS_TOKEN_TTL_SECONDS: optionalInt(900, 60, 3600),
     SESSION_IDLE_SECONDS: optionalInt(86400, 60),
@@ -67,7 +67,7 @@ const rawEnvSchema = z
     ),
     MAIL_FROM: z.preprocess(
       emptyToUndefined,
-      z.string().min(1).default("SSO Oki <noreply@localhost>"),
+      z.string().min(1).default("Aegis <noreply@localhost>"),
     ),
     SMTP_HOST: optionalString,
     SMTP_PORT: optionalInt(587, 1, 65535),

@@ -1,6 +1,15 @@
 # Changelog
 
-All notable changes to **SSO Oki** are documented in this file using [Semantic Versioning](https://semver.org/).
+All notable changes to **Aegis** (formerly **SSO Oki**) are documented in this file using [Semantic Versioning](https://semver.org/).
+
+## [1.1.0] - 2026-12-30
+
+### Added
+- **Aegis ("Tameng Pelindung") Emblem & Favicon (`src/components/brand-emblem.tsx`, `src/app/icon.svg`)**: Shared architectural double-bevel shield emblem with geometric `A` crest and amber keystone across `AuthSplitShell`, `PortalNavbar`, and browser favicon.
+
+### Changed
+- **Brand Rename to Aegis (`v1.1.0`)**: Renamed product identity and defaults from **SSO Oki** to **Aegis** (*Tameng Identitas & Portal SSO*) across `src/lib/env.ts`, `src/lib/auth/public-config.ts`, `src/components/auth/auth-split-shell.tsx`, `src/components/auth/setup-mfa-wizard.tsx`, `src/components/settings/security-console.tsx`, `src/lib/theme.ts` (`aegis-theme`), `src/lib/integration/kit-generator.ts`, `package.json` (`aegis-sso`), `.env.example`, `docker-compose.yml`, and `README.md`.
+- **Runtime Document Title (`src/app/layout.tsx`)**: Switched static `metadata` to `generateMetadata()` so `SSO_BRAND_NAME` is resolved dynamically at request time in Docker/Hostinger environments.
 
 ## [1.0.1] - 2026-12-30
 

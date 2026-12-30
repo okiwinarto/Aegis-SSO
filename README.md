@@ -1,12 +1,12 @@
-# SSO Oki
+# Aegis
 
-Self-hosted OpenID Connect (OIDC) / OAuth 2.1 Identity Provider, App Launcher Portal, Admin Console, and AI Integration Kit built with Next.js 16 (App Router, TypeScript), Better Auth 1.7, Drizzle ORM, and PostgreSQL.
+**Aegis** (*tameng pelindung*) — self-hosted OpenID Connect (OIDC) / OAuth 2.1 Identity Provider, App Launcher Portal, Admin Console, and AI Integration Kit built with Next.js 16 (App Router, TypeScript), Better Auth 1.7, Drizzle ORM, and PostgreSQL.
 
 Designed to run identically on **VPS Docker** (`NEXT_OUTPUT_STANDALONE=true`, non-root `node:22-alpine`) and **Hostinger Managed Node.js Web Hosting** (`npm run build` + `npm start`) with **zero Redis**, **zero WebSockets**, and **zero background daemon workers**.
 
 ## Version
 
-- Current release: `v1.0.0` (see [CHANGELOG.md](CHANGELOG.md))
+- Current release: `v1.1.0` (see [CHANGELOG.md](CHANGELOG.md))
 
 ## Overview & Architecture
 
@@ -35,7 +35,7 @@ Browser / Client App
    HTTPS (TLS)  --->  Reverse Proxy (Nginx / Caddy / Hostinger Edge)
                            |  overwrites X-Forwarded-For, sets X-Forwarded-Proto
                            v
-                SSO Oki (Next.js 16 App Router, Node 22)
+                Aegis (Next.js 16 App Router, Node 22)
                  - Better Auth OIDC / OAuth 2.1 + MFA Gate
                  - Portal, Admin Console, AI Integration Kit
                  - DB-backed rate limits (`rate_limits`)
@@ -107,15 +107,15 @@ Copy `.env.example` to `.env` on the VPS and configure **all required variables*
 NODE_ENV=production
 APP_URL=https://sso.example.com
 
-POSTGRES_DB=sso_oki
-POSTGRES_USER=sso_oki
+POSTGRES_DB=aegis
+POSTGRES_USER=aegis
 POSTGRES_PASSWORD=GENERATE_STRONG_DB_PASSWORD
-DATABASE_URL=postgresql://sso_oki:GENERATE_STRONG_DB_PASSWORD@postgres:5432/sso_oki
+DATABASE_URL=postgresql://aegis:GENERATE_STRONG_DB_PASSWORD@postgres:5432/aegis
 
 BETTER_AUTH_SECRET=GENERATE_AT_LEAST_32_CHARS_BASE64URL
-SSO_BRAND_NAME="SSO Oki"
+SSO_BRAND_NAME="Aegis"
 MAIL_TRANSPORT=smtp
-MAIL_FROM="SSO Oki <noreply@example.com>"
+MAIL_FROM="Aegis <noreply@example.com>"
 SMTP_HOST=smtp.example.com
 SMTP_PORT=465
 SMTP_SECURE=true
@@ -145,17 +145,17 @@ docker compose run --rm --entrypoint node app ./scripts/migrate.mjs
 The production `runner` image intentionally omits `tsx` and `typescript` devDependencies, and `.dockerignore` excludes `.env*`. Because `scripts/seed-admin.ts` validates environment configuration via `getEnv()` (`APP_URL`, `DATABASE_URL`, and `BETTER_AUTH_SECRET` are required), pass `--env-file .env` when running a one-off `builder` container while supplying `SEED_ADMIN_*` only at runtime:
 
 ```bash
-docker build --target builder -t sso-oki:builder .
+docker build --target builder -t aegis:builder .
 docker run --rm \
   --network "$(docker compose ps -q postgres | xargs docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}')" \
   --env-file .env \
   -e SEED_ADMIN_EMAIL="admin@example.com" \
   -e SEED_ADMIN_NAME="Super Admin" \
   -e SEED_ADMIN_PASSWORD="REPLACE_WITH_STRONG_12+_CHAR_PASSWORD" \
-  sso-oki:builder npm run db:seed-admin
+  aegis:builder npm run db:seed-admin
 ```
 
-If your `.env` points `DATABASE_URL` at `localhost` instead of the Compose `postgres` service hostname, override it for the container with `-e DATABASE_URL="postgresql://sso_oki:YOUR_DB_PASSWORD@postgres:5432/sso_oki"`. Never persist `SEED_ADMIN_PASSWORD` in `.env` in production.
+If your `.env` points `DATABASE_URL` at `localhost` instead of the Compose `postgres` service hostname, override it for the container with `-e DATABASE_URL="postgresql://aegis:YOUR_DB_PASSWORD@postgres:5432/aegis"`. Never persist `SEED_ADMIN_PASSWORD` in `.env` in production.
 
 ### 4. Reverse Proxy TLS & Mandatory `X-Forwarded-For` Warning
 
@@ -185,11 +185,11 @@ server {
 }
 ```
 
-If you sit behind Cloudflare or an upstream load balancer, configure Nginx `set_real_ip_from` + `real_ip_header CF-Connecting-IP` (or equivalent trusted-proxy extraction) so `$remote_addr` reflects the real client IP, and still overwrite `X-Forwarded-For $remote_addr` before forwarding to SSO Oki.
+If you sit behind Cloudflare or an upstream load balancer, configure Nginx `set_real_ip_from` + `real_ip_header CF-Connecting-IP` (or equivalent trusted-proxy extraction) so `$remote_addr` reflects the real client IP, and still overwrite `X-Forwarded-For $remote_addr` before forwarding to Aegis.
 
 ## Hostinger Managed Node.js Web Hosting Deployment
 
-SSO Oki runs natively on Hostinger Managed Node.js Web Hosting with zero Redis, zero WebSockets, and zero background workers.
+Aegis runs natively on Hostinger Managed Node.js Web Hosting with zero Redis, zero WebSockets, and zero background workers.
 
 ### 1. App Configuration in hPanel
 
@@ -211,7 +211,7 @@ For **Hostinger SMTP**:
 
 ```env
 MAIL_TRANSPORT=smtp
-MAIL_FROM="SSO Oki <noreply@yourdomain.com>"
+MAIL_FROM="Aegis <noreply@yourdomain.com>"
 SMTP_HOST=smtp.hostinger.com
 SMTP_PORT=465
 SMTP_SECURE=true
@@ -223,7 +223,7 @@ Alternatively, use **Resend**:
 
 ```env
 MAIL_TRANSPORT=resend
-MAIL_FROM="SSO Oki <noreply@yourdomain.com>"
+MAIL_FROM="Aegis <noreply@yourdomain.com>"
 RESEND_API_KEY=re_YOUR_SCOPED_API_KEY
 ```
 
@@ -263,7 +263,7 @@ Verify the live deployment at `https://sso.yourdomain.com/api/health`. Confirm w
 
 | Claim | Type | Description |
 | --- | --- | --- |
-| `sub` | `string` | Immutable unique SSO Oki user identifier |
+| `sub` | `string` | Immutable unique Aegis user identifier |
 | `email` | `string` | Verified lowercase email address |
 | `email_verified` | `boolean` | Email verification flag |
 | `name` | `string` | User display name |

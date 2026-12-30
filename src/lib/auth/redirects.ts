@@ -1,4 +1,4 @@
-const DUMMY_ORIGIN = "http://sso-oki.local";
+const DUMMY_ORIGIN = "http://aegis.local";
 
 export function sanitizeRelativeNextPath(
   raw: string | null | undefined,

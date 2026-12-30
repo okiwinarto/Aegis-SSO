@@ -32,7 +32,7 @@ export const user = pgTable("user", {
     .notNull(),
   // Better Auth twoFactor plugin field
   twoFactorEnabled: boolean("two_factor_enabled").default(false),
-  // SSO Oki extensions
+  // Aegis extensions
   userType: text("user_type").$type<UserType>().default("internal").notNull(),
   systemRole: text("system_role").$type<SystemRole>().default("user").notNull(),
   status: text("status").$type<UserStatus>().default("invited").notNull(),
@@ -54,7 +54,7 @@ export const session = pgTable(
     userId: text("user_id")
       .notNull()
       .references(() => user.id, { onDelete: "cascade" }),
-    // SSO Oki MFA enforcement extensions
+    // Aegis MFA enforcement extensions
     mfaVerifiedAt: timestamp("mfa_verified_at", { withTimezone: true }),
     authMethod: text("auth_method"),
   },

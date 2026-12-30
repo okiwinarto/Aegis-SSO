@@ -21,11 +21,14 @@ const jetbrainsMono = JetBrains_Mono({
 
 const THEME_INIT_SCRIPT = `(function(){try{var k=${JSON.stringify(THEME_STORAGE_KEY)};var t=localStorage.getItem(k);var m=(t==="dark"||t==="light")?t:"light";document.documentElement.dataset.theme=m;document.documentElement.style.colorScheme=m;}catch(e){document.documentElement.dataset.theme="light";document.documentElement.style.colorScheme="light";}})();`;
 
-export const metadata: Metadata = {
-  title: process.env.SSO_BRAND_NAME?.trim() || "SSO Oki",
-  description:
-    "Portal identitas tunggal dan peluncur aplikasi terpusat dengan verifikasi dua langkah wajib.",
-};
+export function generateMetadata(): Metadata {
+  const brandName = process.env.SSO_BRAND_NAME?.trim() || "Aegis";
+  return {
+    title: brandName,
+    description:
+      "Tameng pelindung identitas tunggal dan peluncur aplikasi terpusat dengan verifikasi dua langkah wajib.",
+  };
+}
 
 export default function RootLayout({ children }: { children: ReactNode }) {
   return (

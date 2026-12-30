@@ -1,6 +1,9 @@
 import type { ReactNode } from "react";
 import { KeyRound, Lock, ShieldCheck } from "lucide-react";
+import { BrandEmblem } from "@/components/brand-emblem";
 import { ThemeToggle } from "@/components/theme-toggle";
+
+export { BrandEmblem };
 
 export interface SideHighlight {
   icon: "shield" | "key" | "lock";
@@ -40,35 +43,6 @@ function HighlightIcon({ kind }: { kind: SideHighlight["icon"] }) {
   }
 }
 
-export function BrandEmblem() {
-  return (
-    <span className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)]">
-      <svg
-        width="22"
-        height="22"
-        viewBox="0 0 24 24"
-        fill="none"
-        xmlns="http://www.w3.org/2000/svg"
-        aria-hidden="true"
-      >
-        <path
-          d="M12 2.75L4.75 5.6V11.3C4.75 16.05 7.82 20.1 12 21.45C16.18 20.1 19.25 16.05 19.25 11.3V5.6L12 2.75Z"
-          stroke="var(--accent)"
-          strokeWidth="1.75"
-          strokeLinejoin="round"
-        />
-        <circle cx="12" cy="10.6" r="2.2" fill="var(--accent)" />
-        <path
-          d="M12 12.8V16.1"
-          stroke="var(--amber)"
-          strokeWidth="1.85"
-          strokeLinecap="round"
-        />
-      </svg>
-    </span>
-  );
-}
-
 export interface AuthSplitShellProps {
   brandName?: string;
   eyebrow?: string;
@@ -84,13 +58,13 @@ export interface AuthSplitShellProps {
 }
 
 export function AuthSplitShell({
-  brandName = "SSO Oki",
+  brandName = "Aegis",
   eyebrow,
   title,
   description,
-  sideEyebrow = "Portal Identitas · Khusus Undangan",
-  sideTitle = "Gerbang tunggal untuk seluruh aplikasi kerja Anda.",
-  sideDescription = "Masuk secara aman tanpa menghafal banyak kata sandi. Semua akses dilindungi verifikasi dua langkah.",
+  sideEyebrow = "Tameng Identitas · Khusus Undangan",
+  sideTitle = "Satu tameng pelindung untuk seluruh aplikasi kerja Anda.",
+  sideDescription = "Masuk sekali tanpa menghafal banyak kata sandi. Setiap akses dijaga verifikasi dua langkah dan kendali izin terpusat.",
   sideHighlights = DEFAULT_HIGHLIGHTS,
   sideFooter = "Sesi berlaku 24 jam tidak aktif · Maksimal 7 hari",
   footer,
@@ -121,7 +95,7 @@ export function AuthSplitShell({
                     {brandName}
                   </p>
                   <p className="text-xs text-[var(--ink-muted)]">
-                    Identity Provider &amp; App Launcher
+                    Tameng Identitas &amp; Portal SSO
                   </p>
                 </div>
               </div>

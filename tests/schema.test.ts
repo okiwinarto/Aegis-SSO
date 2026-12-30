@@ -131,7 +131,7 @@ describe("Drizzle schema", () => {
         jwt(),
         magicLink({ sendMagicLink: async () => {} }),
         emailOTP({ sendVerificationOTP: async () => {} }),
-        passkey({ rpID: "localhost", rpName: "SSO Oki" }),
+        passkey({ rpID: "localhost", rpName: "Aegis" }),
         oauthProvider({ loginPage: "/login", consentPage: "/access-denied" }),
       ],
     });

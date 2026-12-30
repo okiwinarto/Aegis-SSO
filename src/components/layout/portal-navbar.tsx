@@ -13,6 +13,7 @@ import {
   ShieldCheck,
   X,
 } from "lucide-react";
+import { BrandEmblem } from "@/components/brand-emblem";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { authClient } from "@/lib/auth/client";
 import { getInitials } from "@/lib/portal/url";
@@ -28,35 +29,6 @@ export interface PortalNavbarUser {
 export interface PortalNavbarProps {
   brandName: string;
   user: PortalNavbarUser;
-}
-
-function NavbarEmblem() {
-  return (
-    <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)]">
-      <svg
-        width="18"
-        height="18"
-        viewBox="0 0 24 24"
-        fill="none"
-        xmlns="http://www.w3.org/2000/svg"
-        aria-hidden="true"
-      >
-        <path
-          d="M12 2.75L4.75 5.6V11.3C4.75 16.05 7.82 20.1 12 21.45C16.18 20.1 19.25 16.05 19.25 11.3V5.6L12 2.75Z"
-          stroke="var(--accent)"
-          strokeWidth="1.75"
-          strokeLinejoin="round"
-        />
-        <circle cx="12" cy="10.6" r="2.2" fill="var(--accent)" />
-        <path
-          d="M12 12.8V16.1"
-          stroke="var(--amber)"
-          strokeWidth="1.85"
-          strokeLinecap="round"
-        />
-      </svg>
-    </span>
-  );
 }
 
 export function PortalNavbar({ brandName, user }: PortalNavbarProps) {
@@ -174,7 +146,7 @@ export function PortalNavbar({ brandName, user }: PortalNavbarProps) {
             href="/portal"
             className="flex shrink-0 items-center gap-2.5 text-sm font-bold tracking-tight text-[var(--ink)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
           >
-            <NavbarEmblem />
+            <BrandEmblem size="sm" />
             <span className="truncate">{brandName}</span>
           </Link>
 

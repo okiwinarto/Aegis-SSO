@@ -180,7 +180,7 @@ describe("Task 8: Apps CRUD, OIDC Client Lifecycle & AI Integration Kit", () => 
     mockGetEnv.mockReturnValue({
       APP_URL,
       NODE_ENV: "test",
-      SSO_BRAND_NAME: "SSO Oki",
+      SSO_BRAND_NAME: "Aegis",
       SESSION_MAX_AGE_SECONDS: 604800,
     });
     mockRevokeUserAppAccess.mockResolvedValue({
@@ -603,7 +603,7 @@ describe("Task 8: Apps CRUD, OIDC Client Lifecycle & AI Integration Kit", () => 
       mockGetEnv.mockReturnValue({
         APP_URL,
         NODE_ENV: "production",
-        SSO_BRAND_NAME: "SSO Oki",
+        SSO_BRAND_NAME: "Aegis",
         SESSION_MAX_AGE_SECONDS: 604800,
       });
 

@@ -1,3 +1,3 @@
 export type ThemeMode = "light" | "dark";
 
-export const THEME_STORAGE_KEY = "sso-oki-theme";
+export const THEME_STORAGE_KEY = "aegis-theme";

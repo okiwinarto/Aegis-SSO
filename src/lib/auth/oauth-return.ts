@@ -35,7 +35,7 @@ const BLOCKED_OAUTH_MANAGEMENT_PREFIXES = [
   "/oauth2/client-resource",
 ] as const;
 
-const DUMMY_ORIGIN = "http://sso-oki.local";
+const DUMMY_ORIGIN = "http://aegis.local";
 
 function normalizeAuthPath(path: string): string {
   const clean = path.split("?")[0] ?? "";
