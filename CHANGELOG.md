@@ -2,6 +2,12 @@
 
 All notable changes to **SSO Oki** are documented in this file using [Semantic Versioning](https://semver.org/).
 
+## [1.0.1] - 2026-12-30
+
+### Fixed
+- **Lazy `auth`/`db`/`pool` Proxy `has` trap (`src/lib/auth/index.ts`, `src/db/index.ts`)**: Added the `Proxy` `has` trap so Better Auth's `toNextJsHandler(auth)` (`"handler" in auth`) routes `/api/auth/*` HTTP requests (including `/api/auth/jwks` and OIDC endpoints) to `auth.handler(request)` instead of throwing `TypeError: a is not a function` at runtime.
+- **SSR theme init storage key (`src/lib/theme.ts`, `src/components/theme-provider.tsx`, `src/app/layout.tsx`)**: Moved `THEME_STORAGE_KEY` out of `"use client"` `theme-provider.tsx` into shared `src/lib/theme.ts` so `RootLayout`'s inline no-flash theme script reads `localStorage.getItem("sso-oki-theme")` instead of `undefined`.
+
 ## [1.0.0] - 2026-12-30
 
 ### Added

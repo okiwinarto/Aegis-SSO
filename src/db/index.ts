@@ -46,6 +46,9 @@ export const pool: Pool = new Proxy({} as Pool, {
     const value = Reflect.get(instance, prop, instance);
     return typeof value === "function" ? value.bind(instance) : value;
   },
+  has(_target, prop) {
+    return Reflect.has(getOrCreatePool(), prop);
+  },
 });
 
 export const db: Database = new Proxy({} as Database, {
@@ -54,6 +57,9 @@ export const db: Database = new Proxy({} as Database, {
     const instance = getOrCreateDb();
     const value = Reflect.get(instance, prop, instance);
     return typeof value === "function" ? value.bind(instance) : value;
+  },
+  has(_target, prop) {
+    return Reflect.has(getOrCreateDb(), prop);
   },
 });
 

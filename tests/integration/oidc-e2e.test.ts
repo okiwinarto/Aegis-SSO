@@ -15,6 +15,7 @@ import {
   oauthClient,
   oauthRefreshToken,
   portalApps,
+  rateLimit,
   session,
   sessionAppGrants,
   user,
@@ -41,6 +42,7 @@ interface MemoryStore {
   session_app_grants: Row[];
   jwks: Row[];
   audit_logs: Row[];
+  rate_limits: Row[];
 }
 
 function createEmptyStore(): MemoryStore {
@@ -60,6 +62,7 @@ function createEmptyStore(): MemoryStore {
     session_app_grants: [],
     jwks: [],
     audit_logs: [],
+    rate_limits: [],
   };
 }
 
@@ -88,6 +91,7 @@ const TABLE_PROP_MAPS: Record<string, Map<string, string>> = {
   session_app_grants: getColumnPropMap(sessionAppGrants),
   jwks: getColumnPropMap(jwks),
   audit_logs: getColumnPropMap(auditLogs),
+  rate_limits: getColumnPropMap(rateLimit),
 };
 
 function getTableAliasName(table: unknown): string {
@@ -947,6 +951,7 @@ const activeStore = vi.hoisted<MemoryStore>(() => ({
   session_app_grants: [],
   jwks: [],
   audit_logs: [],
+  rate_limits: [],
 }));
 
 const sharedDbRef = vi.hoisted<{ current: ReturnType<typeof createInMemoryDb> | null }>(() => ({
@@ -2517,6 +2522,21 @@ describe("SSO Oki end-to-end OIDC & security lifecycle", () => {
       expect(serializedLogs).not.toContain(rawIdToken);
       expect(serializedLogs).not.toContain(rawAccessToken);
       expect(serializedLogs).not.toContain(rawClientSecret);
+
+      // Regression: lazy auth Proxy must expose "handler" via `has` trap so
+      // Better Auth's `toNextJsHandler(auth)` routes requests instead of throwing.
+      const { auth } = await import("@/lib/auth");
+      const { toNextJsHandler } = await import("better-auth/next-js");
+      expect("handler" in auth).toBe(true);
+      const nextHandlers = toNextJsHandler(auth);
+      const blockedRes = await nextHandlers.POST(
+        new Request(`${APP_URL}/api/auth/oauth2/create-client`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ client_name: "blocked" }),
+        }),
+      );
+      expect(blockedRes.status).toBe(403);
     } finally {
       globalThis.__ssoOkiAuth = previousAuth;
     }

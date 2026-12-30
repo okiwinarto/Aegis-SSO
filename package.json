@@ -1,6 +1,6 @@
 {
   "name": "sso-oki",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "Self-hosted OIDC / OAuth 2.1 Identity Provider, App Launcher Portal, Admin Console, and AI Integration Kit",
   "scripts": {

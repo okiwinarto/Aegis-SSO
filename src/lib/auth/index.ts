@@ -1258,4 +1258,7 @@ export const auth: AuthInstance = new Proxy({} as AuthInstance, {
     const value = Reflect.get(instance, prop, instance);
     return typeof value === "function" ? value.bind(instance) : value;
   },
+  has(_target, prop) {
+    return Reflect.has(getAuth(), prop);
+  },
 });

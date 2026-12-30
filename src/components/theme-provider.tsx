@@ -10,9 +10,9 @@ import {
   type ReactNode,
 } from "react";
 
-export type ThemeMode = "light" | "dark";
+import { THEME_STORAGE_KEY, type ThemeMode } from "@/lib/theme";
 
-export const THEME_STORAGE_KEY = "sso-oki-theme";
+export { THEME_STORAGE_KEY, type ThemeMode };
 
 interface ThemeContextValue {
   theme: ThemeMode;

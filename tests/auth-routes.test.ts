@@ -52,6 +52,7 @@ vi.mock("@/db", () => ({
 }));
 
 import { sanitizeRedirectPath } from "@/lib/auth/redirects";
+import { THEME_STORAGE_KEY } from "@/lib/theme";
 import { POST as acceptInvitePost } from "@/app/api/invites/accept/route";
 
 function buildInviteRequest(
@@ -285,5 +286,11 @@ describe("next.config.ts security headers", () => {
       "frame-ancestors 'none'",
     );
     expect(oauthHeaderMap.get("cache-control")).toBe("no-store");
+  });
+});
+
+describe("shared theme storage key", () => {
+  it("exports THEME_STORAGE_KEY from a non-client module for SSR init script", () => {
+    expect(THEME_STORAGE_KEY).toBe("sso-oki-theme");
   });
 });
