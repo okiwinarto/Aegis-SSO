@@ -17,6 +17,12 @@ function mapLoginError(code: string | null): string | null {
     case "invite_required":
     case "not_invited":
       return "Akun ini belum terdaftar. Akses hanya dibuka melalui undangan admin.";
+    case "invite_not_accepted":
+      return "Akun ini belum diaktifkan. Silakan selesaikan aktivasi melalui tautan undangan di email Anda.";
+    case "unverified_email":
+      return "Alamat email akun belum terverifikasi. Pastikan menggunakan email terverifikasi yang terdaftar.";
+    case "invalid_email":
+      return "Format alamat email tidak valid. Silakan periksa kembali email Anda.";
     case "suspended":
       return "Akun Anda sedang dinonaktifkan. Hubungi admin untuk informasi lebih lanjut.";
     case "invalid_token":

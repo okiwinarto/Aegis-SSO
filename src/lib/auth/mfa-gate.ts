@@ -8,6 +8,9 @@ import {
   type UserType,
 } from "@/db/schema";
 import { normalizeEmail } from "@/lib/invites/service";
+import { sanitizeRelativeNextPath } from "./redirects";
+
+export { sanitizeRelativeNextPath };
 
 const MANDATORY_TOTP_EXACT_PATHS = new Set<string>([
   "/magic-link/verify",
@@ -268,23 +271,6 @@ export function stripSessionCookiesFromHeaders(
   for (const cookieHeader of kept) {
     headers.append("set-cookie", cookieHeader);
   }
-}
-
-export function sanitizeRelativeNextPath(
-  raw: string | null | undefined,
-): string {
-  if (!raw || typeof raw !== "string") {
-    return "/";
-  }
-  if (
-    !raw.startsWith("/") ||
-    raw.startsWith("//") ||
-    raw.includes("\\") ||
-    /[\u0000-\u001f\u007f]/.test(raw)
-  ) {
-    return "/";
-  }
-  return raw;
 }
 
 const AUTHORIZE_ENDPOINT_PATH = "/api/auth/oauth2/authorize";

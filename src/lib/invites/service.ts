@@ -344,7 +344,7 @@ export async function createInvite(
     throw err;
   }
 
-  const inviteUrl = `${appUrl}/invite/${encodeURIComponent(rawToken)}`;
+  const inviteUrl = `${appUrl}/accept-invite?token=${encodeURIComponent(rawToken)}`;
 
   await auditLog({
     eventType: "invite.created",

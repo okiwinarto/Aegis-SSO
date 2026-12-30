@@ -1,6 +1,21 @@
-import { sanitizeRelativeNextPath } from "./mfa-gate";
-
 const DUMMY_ORIGIN = "http://sso-oki.local";
+
+export function sanitizeRelativeNextPath(
+  raw: string | null | undefined,
+): string {
+  if (!raw || typeof raw !== "string") {
+    return "/";
+  }
+  if (
+    !raw.startsWith("/") ||
+    raw.startsWith("//") ||
+    raw.includes("\\") ||
+    /[\u0000-\u001f\u007f]/.test(raw)
+  ) {
+    return "/";
+  }
+  return raw;
+}
 
 export function sanitizeRedirectPath(
   next?: string | null,

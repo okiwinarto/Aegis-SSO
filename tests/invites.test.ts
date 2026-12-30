@@ -732,7 +732,9 @@ describe("createInvite", () => {
       { db: createFakeDb(store) as never, writeAuditLog, now: () => fixedNow },
     );
 
-    expect(result.inviteUrl).toBe(`https://sso.example.com/invite/${result.rawToken}`);
+    expect(result.inviteUrl).toBe(
+      `https://sso.example.com/accept-invite?token=${encodeURIComponent(result.rawToken)}`,
+    );
     expect(result.expiresAt.getTime()).toBe(fixedNow.getTime() + 72 * 60 * 60 * 1000);
     expect(store.invites).toHaveLength(1);
     const saved = store.invites[0]!;
@@ -1214,7 +1216,7 @@ describe("transactional mailer", () => {
     await sendInviteEmail({
       to: "budi@example.com",
       name: '<script>alert("xss")</script>',
-      inviteUrl: `https://sso.example.com/invite/${rawInviteToken}`,
+      inviteUrl: `https://sso.example.com/accept-invite?token=${rawInviteToken}`,
       expiresAt: new Date("2027-01-02T03:00:00.000Z"),
       invitedByName: 'Oki & "Tim"',
     });
