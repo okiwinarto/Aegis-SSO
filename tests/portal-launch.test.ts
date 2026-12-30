@@ -1,10 +1,16 @@
+import crypto from "node:crypto";
+import { symmetricDecrypt, symmetricEncrypt } from "better-auth/crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
+
+const TEST_SECRET = "a".repeat(32);
 
 const mockGetUserAppAccess = vi.hoisted(() => vi.fn());
 const mockGetVerifiedSession = vi.hoisted(() => vi.fn());
 const mockRevokeUserCompletely = vi.hoisted(() => vi.fn());
 const mockWriteAuditLog = vi.hoisted(() => vi.fn());
+const mockVerifyPassword = vi.hoisted(() => vi.fn());
+const mockViewBackupCodes = vi.hoisted(() => vi.fn());
 const mockGetEnv = vi.hoisted(() =>
   vi.fn(() => ({
     NODE_ENV: "test",
@@ -26,7 +32,10 @@ const mockGetEnv = vi.hoisted(() =>
 
 const mockDb = vi.hoisted(() => ({
   select: vi.fn(),
+  insert: vi.fn(),
+  update: vi.fn(),
   delete: vi.fn(),
+  execute: vi.fn(),
   transaction: vi.fn(),
 }));
 
@@ -40,6 +49,18 @@ vi.mock("@/lib/auth/mfa-gate", () => ({
 
 vi.mock("@/lib/auth/revocation", () => ({
   revokeUserCompletely: mockRevokeUserCompletely,
+}));
+
+vi.mock("@/lib/auth", () => ({
+  auth: {
+    $context: Promise.resolve({
+      secretConfig: "a".repeat(32),
+    }),
+    api: {
+      verifyPassword: mockVerifyPassword,
+      viewBackupCodes: mockViewBackupCodes,
+    },
+  },
 }));
 
 vi.mock("@/lib/audit", () => ({
@@ -59,11 +80,47 @@ vi.mock("@/db", () => ({
 }));
 
 import { loadLaunchTarget } from "@/lib/portal/launch";
+import { POST as backupCodesPost } from "@/app/api/account/backup-codes/route";
+import { POST as rotate2faPost } from "@/app/api/account/rotate-2fa/route";
 import {
   DELETE as deleteSessions,
   GET as getSessions,
 } from "@/app/api/account/sessions/route";
 import { POST as signOutAllPost } from "@/app/api/account/sign-out-all/route";
+
+const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+function testBase32Decode(input: string): Buffer {
+  const cleaned = input.replace(/=+$/g, "").toUpperCase();
+  let bits = 0;
+  let value = 0;
+  const bytes: number[] = [];
+  for (const char of cleaned) {
+    const idx = BASE32_ALPHABET.indexOf(char);
+    if (idx === -1) continue;
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      bytes.push((value >>> (bits - 8)) & 255);
+      bits -= 8;
+    }
+  }
+  return Buffer.from(bytes);
+}
+
+function generateTotpFromKey(key: Buffer): string {
+  const counter = Math.floor(Date.now() / 30_000);
+  const counterBuf = Buffer.alloc(8);
+  counterBuf.writeBigUInt64BE(BigInt(counter), 0);
+  const digest = crypto.createHmac("sha1", key).update(counterBuf).digest();
+  const offset = digest[digest.length - 1]! & 0x0f;
+  const binary =
+    ((digest[offset]! & 0x7f) << 24) |
+    ((digest[offset + 1]! & 0xff) << 16) |
+    ((digest[offset + 2]! & 0xff) << 8) |
+    (digest[offset + 3]! & 0xff);
+  return String(binary % 1_000_000).padStart(6, "0");
+}
 
 function makeUser(overrides: Record<string, unknown> = {}) {
   return {
@@ -214,18 +271,18 @@ describe("loadLaunchTarget", () => {
     });
   });
 
-  it("denies external user targeting internal_only app", async () => {
+  it("denies external user targeting internal_only app with exact audience_blocked reason", async () => {
     mockGetUserAppAccess.mockResolvedValueOnce({
       user: makeUser({ userType: "external" }),
       app: makeApp({ audience: "internal_only" }),
-      access: { allowed: false, reason: "audience_mismatch" },
+      access: { allowed: false, reason: "audience_blocked" },
       scopedGroups: [],
     });
 
     const result = await loadLaunchTarget("usr_1", "crm-oki");
     expect(result).toEqual({
       outcome: "denied",
-      reason: "audience_mismatch",
+      reason: "audience_blocked",
       appSlug: "crm-oki",
     });
   });
@@ -372,15 +429,24 @@ describe("/api/account/sessions", () => {
     expect(JSON.stringify(json)).not.toContain("secret-session-token");
   });
 
-  it("DELETE rejects mismatched Origin with 403", async () => {
-    const res = await deleteSessions(
+  it("DELETE rejects mismatched or missing Origin with 403", async () => {
+    const mismatchRes = await deleteSessions(
       makeRequest("/api/account/sessions", {
         method: "DELETE",
         origin: "https://evil.example",
         body: { revokeOthers: true },
       }),
     );
-    expect(res.status).toBe(403);
+    expect(mismatchRes.status).toBe(403);
+
+    const missingRes = await deleteSessions(
+      makeRequest("/api/account/sessions", {
+        method: "DELETE",
+        origin: null,
+        body: { revokeOthers: true },
+      }),
+    );
+    expect(missingRes.status).toBe(403);
     expect(mockGetVerifiedSession).not.toHaveBeenCalled();
   });
 
@@ -393,6 +459,29 @@ describe("/api/account/sessions", () => {
       }),
     );
     expect(res.status).toBe(401);
+  });
+
+  it("DELETE rejects invalid or conflicting body params with 400", async () => {
+    mockGetVerifiedSession.mockResolvedValue(
+      makeAuthenticatedSession("sess_current"),
+    );
+
+    const bothRes = await deleteSessions(
+      makeRequest("/api/account/sessions", {
+        method: "DELETE",
+        body: { sessionId: "sess_other", revokeOthers: true },
+      }),
+    );
+    expect(bothRes.status).toBe(400);
+
+    const emptyRes = await deleteSessions(
+      makeRequest("/api/account/sessions", {
+        method: "DELETE",
+        body: {},
+      }),
+    );
+    expect(emptyRes.status).toBe(400);
+    expect(mockDb.transaction).not.toHaveBeenCalled();
   });
 
   it("DELETE rejects revoking current session directly with 400", async () => {
@@ -410,24 +499,62 @@ describe("/api/account/sessions", () => {
     expect(mockDb.transaction).not.toHaveBeenCalled();
   });
 
+  it("DELETE returns 404 when targeting another user's or nonexistent session", async () => {
+    mockGetVerifiedSession.mockResolvedValueOnce(
+      makeAuthenticatedSession("sess_current"),
+    );
+
+    const deleteTokenWhere = vi.fn().mockResolvedValue(undefined);
+    const deleteReturning = vi.fn().mockResolvedValueOnce([]);
+    const deleteWhere = vi.fn(() => ({ returning: deleteReturning }));
+
+    const tx = {
+      delete: vi
+        .fn()
+        .mockImplementationOnce(() => ({ where: deleteTokenWhere }))
+        .mockImplementationOnce(() => ({ where: deleteTokenWhere }))
+        .mockImplementationOnce(() => ({ where: deleteWhere })),
+    };
+    mockDb.transaction.mockImplementationOnce(
+      async (cb: (client: typeof tx) => unknown) => cb(tx),
+    );
+
+    const res = await deleteSessions(
+      makeRequest("/api/account/sessions", {
+        method: "DELETE",
+        body: { sessionId: "sess_belonging_to_other_user" },
+      }),
+    );
+
+    expect(res.status).toBe(404);
+    expect(mockWriteAuditLog).not.toHaveBeenCalled();
+  });
+
   it("DELETE revokes only other sessions when revokeOthers is true", async () => {
     mockGetVerifiedSession.mockResolvedValueOnce(
       makeAuthenticatedSession("sess_current"),
     );
 
-    const selectWhere = vi.fn().mockResolvedValueOnce([{ id: "sess_other_1" }, { id: "sess_other_2" }]);
-    const deleteReturning = vi.fn().mockResolvedValueOnce([{ id: "sess_other_1" }, { id: "sess_other_2" }]);
+    const selectWhere = vi
+      .fn()
+      .mockResolvedValueOnce([{ id: "sess_other_1" }, { id: "sess_other_2" }]);
+    const deleteReturning = vi
+      .fn()
+      .mockResolvedValueOnce([{ id: "sess_other_1" }, { id: "sess_other_2" }]);
     const deleteWhere = vi.fn(() => ({ returning: deleteReturning }));
     const deleteTokenWhere = vi.fn().mockResolvedValue(undefined);
 
     const tx = {
       select: vi.fn(() => ({ from: vi.fn(() => ({ where: selectWhere })) })),
-      delete: vi.fn()
+      delete: vi
+        .fn()
         .mockImplementationOnce(() => ({ where: deleteTokenWhere }))
         .mockImplementationOnce(() => ({ where: deleteTokenWhere }))
         .mockImplementationOnce(() => ({ where: deleteWhere })),
     };
-    mockDb.transaction.mockImplementationOnce(async (cb: (client: typeof tx) => unknown) => cb(tx));
+    mockDb.transaction.mockImplementationOnce(
+      async (cb: (client: typeof tx) => unknown) => cb(tx),
+    );
 
     const res = await deleteSessions(
       makeRequest("/api/account/sessions", {
@@ -454,16 +581,21 @@ describe("/api/account/sessions", () => {
     );
 
     const deleteTokenWhere = vi.fn().mockResolvedValue(undefined);
-    const deleteReturning = vi.fn().mockResolvedValueOnce([{ id: "sess_other_1" }]);
+    const deleteReturning = vi
+      .fn()
+      .mockResolvedValueOnce([{ id: "sess_other_1" }]);
     const deleteWhere = vi.fn(() => ({ returning: deleteReturning }));
 
     const tx = {
-      delete: vi.fn()
+      delete: vi
+        .fn()
         .mockImplementationOnce(() => ({ where: deleteTokenWhere }))
         .mockImplementationOnce(() => ({ where: deleteTokenWhere }))
         .mockImplementationOnce(() => ({ where: deleteWhere })),
     };
-    mockDb.transaction.mockImplementationOnce(async (cb: (client: typeof tx) => unknown) => cb(tx));
+    mockDb.transaction.mockImplementationOnce(
+      async (cb: (client: typeof tx) => unknown) => cb(tx),
+    );
 
     const res = await deleteSessions(
       makeRequest("/api/account/sessions", {
@@ -545,5 +677,397 @@ describe("POST /api/account/sign-out-all", () => {
       revokedSessions: 3,
       revokedTokens: 5,
     });
+  });
+});
+
+describe("POST /api/account/backup-codes", () => {
+  beforeEach(() => {
+    mockGetVerifiedSession.mockReset();
+    mockWriteAuditLog.mockReset();
+    mockVerifyPassword.mockReset();
+    mockViewBackupCodes.mockReset();
+    mockDb.execute.mockReset();
+    mockDb.execute.mockResolvedValue({ rows: [{ count: 1 }] });
+  });
+
+  it("returns 429 and writes denied audit log when rate limit is exceeded", async () => {
+    mockGetVerifiedSession.mockResolvedValueOnce(makeAuthenticatedSession());
+    mockDb.execute.mockResolvedValueOnce({ rows: [{ count: 6 }] });
+
+    const res = await backupCodesPost(
+      makeRequest("/api/account/backup-codes", {
+        method: "POST",
+        body: { password: "ValidPassword123!" },
+      }),
+    );
+
+    expect(res.status).toBe(429);
+    expect(res.headers.get("retry-after")).toBe("60");
+    expect(mockVerifyPassword).not.toHaveBeenCalled();
+    expect(mockWriteAuditLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        eventType: "user.backup_codes.rate_limited",
+        outcome: "denied",
+      }),
+    );
+  });
+
+  it("returns 400 and writes failed audit log on wrong password", async () => {
+    mockGetVerifiedSession.mockResolvedValueOnce(makeAuthenticatedSession());
+    mockVerifyPassword.mockResolvedValueOnce({ status: false });
+
+    const res = await backupCodesPost(
+      makeRequest("/api/account/backup-codes", {
+        method: "POST",
+        body: { password: "WrongPassword123!" },
+      }),
+    );
+
+    expect(res.status).toBe(400);
+    expect(mockViewBackupCodes).not.toHaveBeenCalled();
+    expect(mockWriteAuditLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        eventType: "user.backup_codes.view_failed",
+        outcome: "failed",
+      }),
+    );
+  });
+
+  it("returns 200 with backup codes and writes success audit log", async () => {
+    mockGetVerifiedSession.mockResolvedValueOnce(makeAuthenticatedSession());
+    mockVerifyPassword.mockResolvedValueOnce({ status: true });
+    mockViewBackupCodes.mockResolvedValueOnce({
+      backupCodes: ["abcde-12345", "fghij-67890"],
+    });
+
+    const res = await backupCodesPost(
+      makeRequest("/api/account/backup-codes", {
+        method: "POST",
+        body: { password: "ValidPassword123!" },
+      }),
+    );
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(await res.json()).toEqual({
+      ok: true,
+      backupCodes: ["abcde-12345", "fghij-67890"],
+    });
+    expect(mockWriteAuditLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        eventType: "user.backup_codes.viewed",
+        outcome: "success",
+      }),
+    );
+  });
+});
+
+describe("POST /api/account/rotate-2fa", () => {
+  beforeEach(() => {
+    mockGetVerifiedSession.mockReset();
+    mockWriteAuditLog.mockReset();
+    mockVerifyPassword.mockReset();
+    mockDb.select.mockReset();
+    mockDb.insert.mockReset();
+    mockDb.update.mockReset();
+    mockDb.delete.mockReset();
+    mockDb.execute.mockReset();
+    mockDb.transaction.mockReset();
+    mockDb.execute.mockResolvedValue({ rows: [{ count: 1 }] });
+  });
+
+  it("start rejects with 429 when twoFactor account is locked", async () => {
+    mockGetVerifiedSession.mockResolvedValueOnce(makeAuthenticatedSession());
+    const encryptedSecret = await symmetricEncrypt({
+      key: TEST_SECRET,
+      data: "existing-raw-secret-32-chars-000",
+    });
+
+    mockDb.select.mockReturnValueOnce({
+      from: vi.fn(() => ({
+        where: vi.fn(() => ({
+          limit: vi.fn().mockResolvedValueOnce([
+            {
+              id: "tf_1",
+              secret: encryptedSecret,
+              failedVerificationCount: 10,
+              lockedUntil: new Date(Date.now() + 600_000),
+            },
+          ]),
+        })),
+      })),
+    });
+
+    const res = await rotate2faPost(
+      makeRequest("/api/account/rotate-2fa", {
+        method: "POST",
+        body: { action: "start", currentTotpCode: "000000" },
+      }),
+    );
+
+    expect(res.status).toBe(429);
+    expect(res.headers.get("retry-after")).toBeTruthy();
+    expect(mockWriteAuditLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        eventType: "user.mfa_rotate.locked",
+        outcome: "denied",
+      }),
+    );
+  });
+
+  it("start increments failedVerificationCount and locks after 10 wrong TOTP attempts", async () => {
+    mockGetVerifiedSession.mockResolvedValueOnce(makeAuthenticatedSession());
+    const encryptedSecret = await symmetricEncrypt({
+      key: TEST_SECRET,
+      data: "existing-raw-secret-32-chars-000",
+    });
+
+    mockDb.select.mockReturnValueOnce({
+      from: vi.fn(() => ({
+        where: vi.fn(() => ({
+          limit: vi.fn().mockResolvedValueOnce([
+            {
+              id: "tf_1",
+              secret: encryptedSecret,
+              failedVerificationCount: 9,
+              lockedUntil: null,
+            },
+          ]),
+        })),
+      })),
+    });
+
+    let updatePayload: Record<string, unknown> | null = null;
+    mockDb.update.mockReturnValueOnce({
+      set: vi.fn((vals: Record<string, unknown>) => {
+        updatePayload = vals;
+        return { where: vi.fn().mockResolvedValueOnce(undefined) };
+      }),
+    });
+
+    const wrongCode =
+      generateTotpFromKey(Buffer.from("existing-raw-secret-32-chars-000", "utf8")) ===
+      "111111"
+        ? "222222"
+        : "111111";
+
+    const res = await rotate2faPost(
+      makeRequest("/api/account/rotate-2fa", {
+        method: "POST",
+        body: { action: "start", currentTotpCode: wrongCode },
+      }),
+    );
+
+    expect(res.status).toBe(429);
+    expect(updatePayload).toMatchObject({
+      failedVerificationCount: 10,
+    });
+    expect((updatePayload as unknown as { lockedUntil: Date }).lockedUntil).toBeInstanceOf(
+      Date,
+    );
+    expect(mockWriteAuditLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        eventType: "user.mfa_rotate.start_failed",
+        outcome: "failed",
+        metadata: expect.objectContaining({
+          failedCount: 10,
+          locked: true,
+        }),
+      }),
+    );
+  });
+
+  it("confirm deletes pending row and returns 429 on 5th failed attempt", async () => {
+    mockGetVerifiedSession.mockResolvedValueOnce(makeAuthenticatedSession());
+    const pendingRawSecret = "pending-new-secret-32-chars-0000";
+    const encryptedPending = await symmetricEncrypt({
+      key: TEST_SECRET,
+      data: JSON.stringify({ secret: pendingRawSecret, attempts: 4 }),
+    });
+
+    mockDb.select.mockReturnValueOnce({
+      from: vi.fn(() => ({
+        where: vi.fn(() => ({
+          limit: vi.fn().mockResolvedValueOnce([
+            { id: "ver_1", value: encryptedPending },
+          ]),
+        })),
+      })),
+    });
+
+    const deleteWhere = vi.fn().mockResolvedValueOnce(undefined);
+    mockDb.delete.mockReturnValueOnce({ where: deleteWhere });
+
+    const wrongCode =
+      generateTotpFromKey(Buffer.from(pendingRawSecret, "utf8")) === "000000"
+        ? "999999"
+        : "000000";
+
+    const res = await rotate2faPost(
+      makeRequest("/api/account/rotate-2fa", {
+        method: "POST",
+        body: { action: "confirm", code: wrongCode },
+      }),
+    );
+
+    expect(res.status).toBe(429);
+    expect(deleteWhere).toHaveBeenCalledTimes(1);
+    expect(mockWriteAuditLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        eventType: "user.mfa_rotate.confirm_failed",
+        outcome: "failed",
+        metadata: expect.objectContaining({
+          attempts: 5,
+          invalidated: true,
+        }),
+      }),
+    );
+  });
+
+  it("supports end-to-end TOTP and backup-code crypto interop across start and confirm", async () => {
+    mockGetVerifiedSession.mockResolvedValue(makeAuthenticatedSession());
+
+    // START with valid current TOTP -> resets failures & persists encrypted pending secret
+    const oldRawSecret = "existing-raw-secret-32-chars-000";
+    const oldEncrypted = await symmetricEncrypt({
+      key: TEST_SECRET,
+      data: oldRawSecret,
+    });
+    const oldCode = generateTotpFromKey(Buffer.from(oldRawSecret, "utf8"));
+
+    mockDb.select.mockReturnValueOnce({
+      from: vi.fn(() => ({
+        where: vi.fn(() => ({
+          limit: vi.fn().mockResolvedValueOnce([
+            {
+              id: "tf_1",
+              secret: oldEncrypted,
+              failedVerificationCount: 3,
+              lockedUntil: null,
+            },
+          ]),
+        })),
+      })),
+    });
+
+    let resetPayload: Record<string, unknown> | null = null;
+    mockDb.update.mockReturnValueOnce({
+      set: vi.fn((vals: Record<string, unknown>) => {
+        resetPayload = vals;
+        return { where: vi.fn().mockResolvedValueOnce(undefined) };
+      }),
+    });
+
+    let storedPendingValue = "";
+    const startTx = {
+      delete: vi.fn(() => ({ where: vi.fn().mockResolvedValueOnce(undefined) })),
+      insert: vi.fn(() => ({
+        values: vi.fn((row: { value: string }) => {
+          storedPendingValue = row.value;
+          return Promise.resolve();
+        }),
+      })),
+    };
+    mockDb.transaction.mockImplementationOnce(
+      async (cb: (client: typeof startTx) => unknown) => cb(startTx),
+    );
+
+    const startRes = await rotate2faPost(
+      makeRequest("/api/account/rotate-2fa", {
+        method: "POST",
+        body: { action: "start", currentTotpCode: oldCode },
+      }),
+    );
+    expect(startRes.status).toBe(200);
+    expect(resetPayload).toEqual({
+      failedVerificationCount: 0,
+      lockedUntil: null,
+    });
+
+    const startJson = (await startRes.json()) as {
+      totpURI: string;
+      manualSecret: string;
+    };
+    const uri = new URL(startJson.totpURI);
+    expect(uri.protocol).toBe("otpauth:");
+    expect(uri.searchParams.get("secret")).toBe(startJson.manualSecret);
+
+    // Derive TOTP exactly as Google Authenticator does (Base32 decode URI secret)
+    const decodedKey = testBase32Decode(startJson.manualSecret);
+    const newCode = generateTotpFromKey(decodedKey);
+
+    // CONFIRM with derived TOTP code
+    mockDb.select.mockReturnValueOnce({
+      from: vi.fn(() => ({
+        where: vi.fn(() => ({
+          limit: vi.fn().mockResolvedValueOnce([
+            { id: "ver_2", value: storedPendingValue },
+          ]),
+        })),
+      })),
+    });
+
+    let updatedTwoFactor: {
+      secret: string;
+      backupCodes: string;
+      verified: boolean;
+      failedVerificationCount: number;
+      lockedUntil: null;
+    } | null = null;
+    const confirmTx = {
+      update: vi.fn(() => ({
+        set: vi.fn((vals: typeof updatedTwoFactor) => {
+          updatedTwoFactor = vals;
+          return {
+            where: vi.fn(() => ({
+              returning: vi.fn().mockResolvedValueOnce([{ id: "tf_1" }]),
+            })),
+          };
+        }),
+      })),
+      insert: vi.fn(),
+      delete: vi.fn(() => ({ where: vi.fn().mockResolvedValueOnce(undefined) })),
+    };
+    mockDb.transaction.mockImplementationOnce(
+      async (cb: (client: typeof confirmTx) => unknown) => cb(confirmTx),
+    );
+
+    const confirmRes = await rotate2faPost(
+      makeRequest("/api/account/rotate-2fa", {
+        method: "POST",
+        body: { action: "confirm", code: newCode },
+      }),
+    );
+
+    expect(confirmRes.status).toBe(200);
+    const confirmJson = (await confirmRes.json()) as {
+      ok: boolean;
+      backupCodes: string[];
+    };
+    expect(confirmJson.ok).toBe(true);
+    expect(confirmJson.backupCodes).toHaveLength(10);
+    for (const code of confirmJson.backupCodes) {
+      expect(code).toMatch(/^[a-zA-Z0-9]{5}-[a-zA-Z0-9]{5}$/);
+    }
+
+    // Verify encrypted secret & backup codes decrypt identically to Better Auth format
+    const decryptedSecret = await symmetricDecrypt({
+      key: TEST_SECRET,
+      data: updatedTwoFactor!.secret,
+    });
+    expect(Buffer.from(decryptedSecret, "utf8")).toEqual(decodedKey);
+
+    const decryptedCodesJson = await symmetricDecrypt({
+      key: TEST_SECRET,
+      data: updatedTwoFactor!.backupCodes,
+    });
+    expect(JSON.parse(decryptedCodesJson)).toEqual(confirmJson.backupCodes);
+
+    expect(mockWriteAuditLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        eventType: "user.mfa_rotated",
+        outcome: "success",
+      }),
+    );
   });
 });

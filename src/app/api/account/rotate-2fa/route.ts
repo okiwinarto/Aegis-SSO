@@ -11,6 +11,7 @@ import { z } from "zod";
 import { db } from "@/db";
 import { twoFactor, verification } from "@/db/schema";
 import {
+  checkAccountRateLimit,
   noStoreJson,
   readJsonBody,
   requireAuthenticatedSession,
@@ -26,6 +27,12 @@ const ROTATION_TTL_MS = 10 * 60 * 1000;
 const TOTP_PERIOD_SECONDS = 30;
 const TOTP_DIGITS = 6;
 const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_START_MAX = 5;
+const RATE_LIMIT_CONFIRM_MAX = 10;
+const MAX_TOTP_FAILED_ATTEMPTS = 10;
+const TOTP_LOCKOUT_MS = 900 * 1000;
+const MAX_ROTATE_CONFIRM_ATTEMPTS = 5;
 
 const rotateSchema = z.discriminatedUnion("action", [
   z
@@ -50,6 +57,11 @@ const rotateSchema = z.discriminatedUnion("action", [
       .regex(/^\d{6}$/, "Masukkan 6 digit kode dari Authenticator baru."),
   }),
 ]);
+
+interface PendingRotationPayload {
+  secret: string;
+  attempts: number;
+}
 
 function base32Encode(input: Buffer): string {
   let bits = 0;
@@ -150,6 +162,31 @@ function getPendingIdentifier(userId: string): string {
   return `2fa-rotate:${userId}`;
 }
 
+function parsePendingPayload(decrypted: string): PendingRotationPayload {
+  try {
+    const parsed = JSON.parse(decrypted) as unknown;
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      "secret" in parsed &&
+      typeof (parsed as { secret?: unknown }).secret === "string"
+    ) {
+      const rawAttempts = (parsed as { attempts?: unknown }).attempts;
+      const attempts =
+        typeof rawAttempts === "number" && Number.isInteger(rawAttempts) && rawAttempts >= 0
+          ? rawAttempts
+          : 0;
+      return {
+        secret: (parsed as { secret: string }).secret,
+        attempts,
+      };
+    }
+  } catch {
+    // Fallback for plain legacy secret string
+  }
+  return { secret: decrypted, attempts: 0 };
+}
+
 export async function POST(request: NextRequest) {
   const originError = verifySameOrigin(request);
   if (originError) {
@@ -180,14 +217,51 @@ export async function POST(request: NextRequest) {
   const { verified } = authResult;
   const reqMeta = getRequestMeta(request.headers);
   const identifier = getPendingIdentifier(verified.user.id);
+  const isStart = parsed.data.action === "start";
+
+  try {
+    const allowed = await checkAccountRateLimit(
+      `rotate_2fa_${parsed.data.action}:${verified.user.id}:${reqMeta.ipAddress ?? "unknown"}`,
+      isStart ? RATE_LIMIT_START_MAX : RATE_LIMIT_CONFIRM_MAX,
+      RATE_LIMIT_WINDOW_MS,
+    );
+    if (!allowed) {
+      await writeAuditLog({
+        eventType: "user.mfa_rotate.rate_limited",
+        actorUserId: verified.user.id,
+        targetUserId: verified.user.id,
+        ipAddress: reqMeta.ipAddress,
+        userAgent: reqMeta.userAgent,
+        outcome: "denied",
+        metadata: { action: parsed.data.action },
+      });
+      const res = noStoreJson(
+        {
+          error:
+            "Terlalu banyak percobaan. Silakan tunggu satu menit lalu coba lagi.",
+        },
+        429,
+      );
+      res.headers.set("Retry-After", "60");
+      return res;
+    }
+  } catch (err) {
+    console.error("[rotate-2fa] Rate limit check failed", {
+      errorName: err instanceof Error ? err.name : "UnknownError",
+    });
+    return noStoreJson(
+      { error: "Layanan sedang sibuk. Silakan coba beberapa saat lagi." },
+      503,
+    );
+  }
 
   try {
     const ctx = await auth.$context;
+    const now = new Date();
 
     if (parsed.data.action === "start") {
-      let authorized = false;
-
       if (parsed.data.currentPassword) {
+        let authorized = false;
         try {
           const check = await auth.api.verifyPassword({
             body: { password: parsed.data.currentPassword },
@@ -200,35 +274,165 @@ export async function POST(request: NextRequest) {
           }
           authorized = false;
         }
+
+        if (!authorized) {
+          await writeAuditLog({
+            eventType: "user.mfa_rotate.start_failed",
+            actorUserId: verified.user.id,
+            targetUserId: verified.user.id,
+            ipAddress: reqMeta.ipAddress,
+            userAgent: reqMeta.userAgent,
+            outcome: "failed",
+            metadata: { method: "password", reason: "invalid_password" },
+          });
+          return noStoreJson(
+            {
+              error:
+                "Konfirmasi identitas gagal. Periksa kata sandi atau kode 2FA Anda.",
+            },
+            400,
+          );
+        }
       } else if (parsed.data.currentTotpCode) {
         const [existing] = await db
-          .select({ secret: twoFactor.secret })
+          .select({
+            id: twoFactor.id,
+            secret: twoFactor.secret,
+            failedVerificationCount: twoFactor.failedVerificationCount,
+            lockedUntil: twoFactor.lockedUntil,
+          })
           .from(twoFactor)
           .where(eq(twoFactor.userId, verified.user.id))
           .limit(1);
 
-        if (existing) {
-          const decrypted = await symmetricDecrypt({
-            key: ctx.secretConfig,
-            data: existing.secret,
+        if (!existing) {
+          await writeAuditLog({
+            eventType: "user.mfa_rotate.start_failed",
+            actorUserId: verified.user.id,
+            targetUserId: verified.user.id,
+            ipAddress: reqMeta.ipAddress,
+            userAgent: reqMeta.userAgent,
+            outcome: "failed",
+            metadata: { method: "totp", reason: "not_enrolled" },
           });
-          authorized = verifyTotpCode(decrypted, parsed.data.currentTotpCode);
+          return noStoreJson(
+            {
+              error:
+                "Konfirmasi identitas gagal. Periksa kata sandi atau kode 2FA Anda.",
+            },
+            400,
+          );
+        }
+
+        if (
+          existing.lockedUntil &&
+          existing.lockedUntil.getTime() > now.getTime()
+        ) {
+          const retryAfterSeconds = Math.max(
+            1,
+            Math.ceil((existing.lockedUntil.getTime() - now.getTime()) / 1000),
+          );
+          await writeAuditLog({
+            eventType: "user.mfa_rotate.locked",
+            actorUserId: verified.user.id,
+            targetUserId: verified.user.id,
+            ipAddress: reqMeta.ipAddress,
+            userAgent: reqMeta.userAgent,
+            outcome: "denied",
+            metadata: {
+              method: "totp",
+              lockedUntil: existing.lockedUntil.toISOString(),
+            },
+          });
+          const res = noStoreJson(
+            {
+              error:
+                "Verifikasi Authenticator sementara dikunci karena terlalu banyak percobaan gagal. Silakan tunggu 15 menit.",
+            },
+            429,
+          );
+          res.headers.set("Retry-After", String(retryAfterSeconds));
+          return res;
+        }
+
+        const decrypted = await symmetricDecrypt({
+          key: ctx.secretConfig,
+          data: existing.secret,
+        });
+        const valid = verifyTotpCode(decrypted, parsed.data.currentTotpCode);
+
+        if (!valid) {
+          const nextFailedCount = (existing.failedVerificationCount ?? 0) + 1;
+          const shouldLock = nextFailedCount >= MAX_TOTP_FAILED_ATTEMPTS;
+          const lockedUntil = shouldLock
+            ? new Date(now.getTime() + TOTP_LOCKOUT_MS)
+            : null;
+
+          await db
+            .update(twoFactor)
+            .set({
+              failedVerificationCount: nextFailedCount,
+              lockedUntil,
+            })
+            .where(eq(twoFactor.id, existing.id));
+
+          await writeAuditLog({
+            eventType: "user.mfa_rotate.start_failed",
+            actorUserId: verified.user.id,
+            targetUserId: verified.user.id,
+            ipAddress: reqMeta.ipAddress,
+            userAgent: reqMeta.userAgent,
+            outcome: "failed",
+            metadata: {
+              method: "totp",
+              reason: "invalid_code",
+              failedCount: nextFailedCount,
+              locked: shouldLock,
+            },
+          });
+
+          if (shouldLock) {
+            const res = noStoreJson(
+              {
+                error:
+                  "Terlalu banyak kode salah. Verifikasi Authenticator dikunci selama 15 menit.",
+              },
+              429,
+            );
+            res.headers.set("Retry-After", String(TOTP_LOCKOUT_MS / 1000));
+            return res;
+          }
+
+          return noStoreJson(
+            {
+              error:
+                "Konfirmasi identitas gagal. Periksa kata sandi atau kode 2FA Anda.",
+            },
+            400,
+          );
+        }
+
+        if ((existing.failedVerificationCount ?? 0) > 0 || existing.lockedUntil) {
+          await db
+            .update(twoFactor)
+            .set({
+              failedVerificationCount: 0,
+              lockedUntil: null,
+            })
+            .where(eq(twoFactor.id, existing.id));
         }
       }
 
-      if (!authorized) {
-        return noStoreJson(
-          { error: "Konfirmasi identitas gagal. Periksa kata sandi atau kode 2FA Anda." },
-          400,
-        );
-      }
-
       const newSecret = generateRandomString(32);
+      const pendingPayload: PendingRotationPayload = {
+        secret: newSecret,
+        attempts: 0,
+      };
       const encryptedPending = await symmetricEncrypt({
         key: ctx.secretConfig,
-        data: newSecret,
+        data: JSON.stringify(pendingPayload),
       });
-      const expiresAt = new Date(Date.now() + ROTATION_TTL_MS);
+      const expiresAt = new Date(now.getTime() + ROTATION_TTL_MS);
 
       await db.transaction(async (tx) => {
         await tx
@@ -257,7 +461,6 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    const now = new Date();
     const [pending] = await db
       .select({
         id: verification.id,
@@ -273,6 +476,15 @@ export async function POST(request: NextRequest) {
       .limit(1);
 
     if (!pending) {
+      await writeAuditLog({
+        eventType: "user.mfa_rotate.confirm_failed",
+        actorUserId: verified.user.id,
+        targetUserId: verified.user.id,
+        ipAddress: reqMeta.ipAddress,
+        userAgent: reqMeta.userAgent,
+        outcome: "failed",
+        metadata: { reason: "pending_missing_or_expired" },
+      });
       return noStoreJson(
         {
           error:
@@ -282,16 +494,80 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const pendingSecret = await symmetricDecrypt({
+    const decryptedPending = await symmetricDecrypt({
       key: ctx.secretConfig,
       data: pending.value,
     });
+    const pendingPayload = parsePendingPayload(decryptedPending);
 
-    if (!verifyTotpCode(pendingSecret, parsed.data.code)) {
+    if (pendingPayload.attempts >= MAX_ROTATE_CONFIRM_ATTEMPTS) {
+      await db.delete(verification).where(eq(verification.id, pending.id));
+      await writeAuditLog({
+        eventType: "user.mfa_rotate.confirm_exhausted",
+        actorUserId: verified.user.id,
+        targetUserId: verified.user.id,
+        ipAddress: reqMeta.ipAddress,
+        userAgent: reqMeta.userAgent,
+        outcome: "denied",
+        metadata: { attempts: pendingPayload.attempts },
+      });
       return noStoreJson(
         {
           error:
-            "Kode 6 digit dari Authenticator baru belum cocok. Pastikan jam ponsel sinkron otomatis.",
+            "Batas percobaan konfirmasi tercapai. Mulai ulang proses rotasi QR dari awal.",
+        },
+        429,
+      );
+    }
+
+    if (!verifyTotpCode(pendingPayload.secret, parsed.data.code)) {
+      const nextAttempts = pendingPayload.attempts + 1;
+      const exhausted = nextAttempts >= MAX_ROTATE_CONFIRM_ATTEMPTS;
+
+      if (exhausted) {
+        await db.delete(verification).where(eq(verification.id, pending.id));
+      } else {
+        const updatedEncrypted = await symmetricEncrypt({
+          key: ctx.secretConfig,
+          data: JSON.stringify({
+            secret: pendingPayload.secret,
+            attempts: nextAttempts,
+          } satisfies PendingRotationPayload),
+        });
+        await db
+          .update(verification)
+          .set({ value: updatedEncrypted })
+          .where(eq(verification.id, pending.id));
+      }
+
+      await writeAuditLog({
+        eventType: "user.mfa_rotate.confirm_failed",
+        actorUserId: verified.user.id,
+        targetUserId: verified.user.id,
+        ipAddress: reqMeta.ipAddress,
+        userAgent: reqMeta.userAgent,
+        outcome: "failed",
+        metadata: {
+          reason: "invalid_code",
+          attempts: nextAttempts,
+          invalidated: exhausted,
+        },
+      });
+
+      if (exhausted) {
+        return noStoreJson(
+          {
+            error:
+              "Batas 5 percobaan kode salah tercapai. Sesi rotasi dibatalkan — mulai ulang proses dari awal.",
+          },
+          429,
+        );
+      }
+
+      const remaining = MAX_ROTATE_CONFIRM_ATTEMPTS - nextAttempts;
+      return noStoreJson(
+        {
+          error: `Kode 6 digit dari Authenticator baru belum cocok. Sisa percobaan: ${remaining}.`,
         },
         400,
       );
@@ -300,7 +576,7 @@ export async function POST(request: NextRequest) {
     const backupCodes = generateFreshBackupCodes();
     const encryptedSecret = await symmetricEncrypt({
       key: ctx.secretConfig,
-      data: pendingSecret,
+      data: pendingPayload.secret,
     });
     const encryptedBackupCodes = await symmetricEncrypt({
       key: ctx.secretConfig,

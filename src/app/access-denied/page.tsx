@@ -18,11 +18,18 @@ function resolveDenialCopy(reason: string | null, appSlug: string | null) {
         title: "Akun Anda sedang tidak aktif",
         body: "Sesi dan akses masuk Anda sementara ditangguhkan oleh admin. Hubungi pengelola ruang kerja jika ini adalah kekeliruan.",
       };
+    case "audience_blocked":
     case "audience_mismatch":
       return {
         badge: "Akses Terbatas",
         title: "Aplikasi ini khusus tim internal",
         body: `Akun mitra eksternal tidak diizinkan membuka ${appLabel}. Anda tetap dapat menggunakan aplikasi lain yang muncul di portal Anda.`,
+      };
+    case "app_archived":
+      return {
+        badge: "Aplikasi Diarsipkan",
+        title: `${appSlug ? `Aplikasi "${appSlug}"` : "Aplikasi ini"} sudah tidak aktif`,
+        body: "Aplikasi telah diarsipkan oleh admin sehingga tidak dapat dibuka kembali melalui portal.",
       };
     case "explicit_deny":
       return {

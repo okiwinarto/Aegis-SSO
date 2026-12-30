@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, gt } from "drizzle-orm";
 import { ArrowLeft } from "lucide-react";
 import { PortalNavbar } from "@/components/layout/portal-navbar";
 import { SecurityConsole } from "@/components/settings/security-console";
@@ -15,6 +15,7 @@ import {
 } from "@/db/schema";
 import { getVerifiedSession } from "@/lib/auth/mfa-gate";
 import { getPublicAuthConfig } from "@/lib/auth/public-config";
+import { getEnv } from "@/lib/env";
 import { MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH } from "@/lib/invites/service";
 
 export const dynamic = "force-dynamic";
@@ -36,6 +37,10 @@ export default async function SecuritySettingsPage() {
 
   const userId = verified.user.id;
   const isExternal = verified.user.userType === "external";
+  const now = new Date();
+  const maxAgeCutoff = new Date(
+    now.getTime() - getEnv().SESSION_MAX_AGE_SECONDS * 1000,
+  );
 
   const [groupRows, passkeyRows, accountRows, sessionRows] = await Promise.all([
     db
@@ -85,7 +90,13 @@ export default async function SecuritySettingsPage() {
         mfaVerifiedAt: session.mfaVerifiedAt,
       })
       .from(session)
-      .where(eq(session.userId, userId))
+      .where(
+        and(
+          eq(session.userId, userId),
+          gt(session.expiresAt, now),
+          gt(session.createdAt, maxAgeCutoff),
+        ),
+      )
       .orderBy(desc(session.updatedAt)),
   ]);
 

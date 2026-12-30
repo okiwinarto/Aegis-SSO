@@ -1,4 +1,7 @@
+import crypto from "node:crypto";
+import { sql } from "drizzle-orm";
 import { NextResponse, type NextRequest } from "next/server";
+import { db } from "@/db";
 import { getVerifiedSession } from "@/lib/auth/mfa-gate";
 import { getEnv } from "@/lib/env";
 
@@ -98,6 +101,36 @@ export async function readJsonBody(
       response: noStoreJson({ error: "Format permintaan tidak valid." }, 400),
     };
   }
+}
+
+export async function checkAccountRateLimit(
+  rateKey: string,
+  maxAttempts: number,
+  windowMs: number,
+): Promise<boolean> {
+  const nowMs = Date.now();
+  const result = await db.execute(sql`
+    INSERT INTO rate_limits (id, key, count, last_request)
+    VALUES (${crypto.randomUUID()}, ${rateKey}, 1, ${nowMs})
+    ON CONFLICT (key) DO UPDATE SET
+      count = CASE
+        WHEN ${nowMs} - rate_limits.last_request >= ${windowMs} THEN 1
+        ELSE rate_limits.count + 1
+      END,
+      last_request = CASE
+        WHEN ${nowMs} - rate_limits.last_request >= ${windowMs} THEN ${nowMs}
+        ELSE rate_limits.last_request
+      END
+    RETURNING count
+  `);
+
+  const rows =
+    result && typeof result === "object" && "rows" in result
+      ? (result.rows as Array<{ count?: number | string }>)
+      : [];
+  const rawCount = rows[0]?.count;
+  const count = Number(rawCount ?? 0);
+  return count <= maxAttempts;
 }
 
 export function expireSessionCookies(response: NextResponse): void {

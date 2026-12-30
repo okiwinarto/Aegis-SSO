@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, ne } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, ne } from "drizzle-orm";
 import type { NextRequest } from "next/server";
 import { z } from "zod";
 import { db } from "@/db";
@@ -10,6 +10,7 @@ import {
   verifySameOrigin,
 } from "@/lib/account/api-guard";
 import { getRequestMeta, writeAuditLog } from "@/lib/audit";
+import { getEnv } from "@/lib/env";
 
 export const dynamic = "force-dynamic";
 
@@ -32,6 +33,10 @@ export async function GET(request: NextRequest) {
   const { verified } = authResult;
 
   try {
+    const now = new Date();
+    const maxAgeMs = getEnv().SESSION_MAX_AGE_SECONDS * 1000;
+    const maxAgeCutoff = new Date(now.getTime() - maxAgeMs);
+
     const rows = await db
       .select({
         id: session.id,
@@ -44,7 +49,13 @@ export async function GET(request: NextRequest) {
         mfaVerifiedAt: session.mfaVerifiedAt,
       })
       .from(session)
-      .where(eq(session.userId, verified.user.id))
+      .where(
+        and(
+          eq(session.userId, verified.user.id),
+          gt(session.expiresAt, now),
+          gt(session.createdAt, maxAgeCutoff),
+        ),
+      )
       .orderBy(desc(session.updatedAt));
 
     return noStoreJson({

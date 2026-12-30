@@ -38,7 +38,7 @@ export interface LaunchHandoffCardProps {
   userEmail: string;
 }
 
-type PopupState = "preparing" | "opened" | "blocked";
+type LaunchState = "preparing" | "attempted";
 
 export function LaunchHandoffCard({
   app,
@@ -50,7 +50,7 @@ export function LaunchHandoffCard({
   const safeUrl = isSafeLaunchUrl(app.launchUrl) ? app.launchUrl : null;
   const safeIcon = isSafeIconUrl(app.iconUrl) ? app.iconUrl : null;
   const safeColor = sanitizeAccentColor(app.accentColor);
-  const [popupState, setPopupState] = useState<PopupState>("preparing");
+  const [launchState, setLaunchState] = useState<LaunchState>("preparing");
   const openedOnceRef = useRef(false);
 
   useEffect(() => {
@@ -64,12 +64,8 @@ export function LaunchHandoffCard({
         return;
       }
       openedOnceRef.current = true;
-      const popup = window.open(safeUrl, "_blank", "noopener,noreferrer");
-      if (!popup || popup.closed || typeof popup.closed === "undefined") {
-        setPopupState("blocked");
-      } else {
-        setPopupState("opened");
-      }
+      window.open(safeUrl, "_blank", "noopener,noreferrer");
+      setLaunchState("attempted");
     }, delayMs);
 
     return () => window.clearTimeout(timer);
@@ -184,28 +180,21 @@ export function LaunchHandoffCard({
           <div className="space-y-3 rounded-xl border border-[var(--border)] bg-[var(--surface-subtle)] p-4">
             <div className="flex items-center justify-between gap-3">
               <div className="flex items-center gap-2.5">
-                {popupState === "preparing" ? (
+                {launchState === "preparing" ? (
                   <Loader2
                     className="h-4 w-4 animate-spin text-[var(--accent)]"
                     aria-hidden="true"
                   />
-                ) : popupState === "opened" ? (
+                ) : (
                   <CheckCircle2
                     className="h-4 w-4 text-[var(--accent)]"
                     aria-hidden="true"
                   />
-                ) : (
-                  <ShieldCheck
-                    className="h-4 w-4 text-[var(--amber)]"
-                    aria-hidden="true"
-                  />
                 )}
                 <p className="text-sm font-semibold text-[var(--ink)]">
-                  {popupState === "preparing"
+                  {launchState === "preparing"
                     ? "Menyiapkan Sesi SSO..."
-                    : popupState === "opened"
-                      ? "Aplikasi terbuka di tab baru"
-                      : "Siap membuka aplikasi"}
+                    : "Membuka aplikasi di tab baru"}
                 </p>
               </div>
               <span className="truncate font-mono text-[11px] text-[var(--ink-subtle)]">
@@ -216,23 +205,26 @@ export function LaunchHandoffCard({
             <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--border)]">
               <div
                 className={`h-full rounded-full bg-[var(--accent)] transition-all duration-700 ${
-                  popupState === "preparing" ? "w-2/3 animate-pulse" : "w-full"
+                  launchState === "preparing" ? "w-2/3 animate-pulse" : "w-full"
                 }`}
               />
             </div>
           </div>
         )}
 
-        {popupState === "blocked" ? (
+        {launchState === "attempted" ? (
           <div
             role="status"
-            className="flex items-start gap-2.5 rounded-xl border border-[var(--amber-border)] bg-[var(--amber-soft)] px-3.5 py-3 text-xs leading-relaxed text-[var(--amber-ink)]"
+            className="flex items-start gap-2.5 rounded-xl border border-[var(--border)] bg-[var(--surface-subtle)] px-3.5 py-3 text-xs leading-relaxed text-[var(--ink-muted)]"
           >
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+            <ShieldCheck
+              className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent)]"
+              aria-hidden="true"
+            />
             <span>
-              Browser memblokir pembukaan tab otomatis. Klik tombol{" "}
-              <strong>Buka Aplikasi Sekarang</strong> di bawah ini untuk
-              melanjutkan secara manual.
+              Jika tab aplikasi belum terbuka otomatis oleh browser, klik tombol{" "}
+              <strong className="text-[var(--ink)]">Buka Aplikasi Sekarang</strong>{" "}
+              di bawah ini.
             </span>
           </div>
         ) : null}
@@ -247,14 +239,10 @@ export function LaunchHandoffCard({
             href={safeUrl}
             target="_blank"
             rel="noopener noreferrer"
-            onClick={() => setPopupState("opened")}
+            onClick={() => setLaunchState("attempted")}
             className="sso-btn-primary"
           >
-            <span>
-              {popupState === "opened"
-                ? "Buka Ulang di Tab Baru"
-                : "Buka Aplikasi Sekarang"}
-            </span>
+            <span>Buka Aplikasi Sekarang</span>
             <ExternalLink className="h-4 w-4" aria-hidden="true" />
           </a>
         </div>

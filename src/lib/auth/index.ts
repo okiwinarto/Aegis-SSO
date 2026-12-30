@@ -73,6 +73,18 @@ const MFA_STAMP_AUTH_METHOD: Record<string, string> = {
   "/passkey/verify-authentication": "passkey",
 };
 
+const pendingChangePasswordMfa = new WeakMap<
+  object,
+  { mfaVerifiedAt: Date; authMethod: string | null }
+>();
+
+function getHookRequestKey(ctx: {
+  request?: Request;
+  context: object;
+}): object {
+  return ctx.request ?? ctx.context;
+}
+
 export interface SsoOidcClaims {
   sso_user_type: UserType;
   app_role: string;
@@ -412,6 +424,32 @@ function createAuthInstance() {
           };
         }
 
+        // Preserve MFA verification metadata across /change-password session rotation
+        if (path === "/change-password") {
+          const current = await getSessionFromCtx(ctx);
+          const currentSession = current?.session as
+            | {
+                mfaVerifiedAt?: Date | string | null;
+                authMethod?: string | null;
+              }
+            | undefined;
+          if (currentSession?.mfaVerifiedAt) {
+            const parsedMfaDate =
+              currentSession.mfaVerifiedAt instanceof Date
+                ? currentSession.mfaVerifiedAt
+                : new Date(currentSession.mfaVerifiedAt);
+            if (!Number.isNaN(parsedMfaDate.getTime())) {
+              pendingChangePasswordMfa.set(getHookRequestKey(ctx), {
+                mfaVerifiedAt: parsedMfaDate,
+                authMethod:
+                  typeof currentSession.authMethod === "string"
+                    ? currentSession.authMethod
+                    : null,
+              });
+            }
+          }
+        }
+
         // Require completed TOTP MFA before enrolling any Passkey
         if (PASSKEY_REGISTER_PATHS.has(path)) {
           const current = await getSessionFromCtx(ctx);
@@ -670,6 +708,44 @@ function createAuthInstance() {
             twoFactorRedirect: true,
             twoFactorMethods: ["totp"],
           });
+        }
+
+        // Preserve mfaVerifiedAt & authMethod when /change-password rotates the active session
+        if (path === "/change-password") {
+          const reqKey = getHookRequestKey(ctx);
+          const preserved = pendingChangePasswordMfa.get(reqKey);
+          pendingChangePasswordMfa.delete(reqKey);
+
+          const isErrorResponse =
+            ctx.context.returned instanceof APIError &&
+            ctx.context.returned.statusCode >= 400;
+          if (preserved && !isErrorResponse) {
+            const cookieToken = readSetCookieValue(
+              ctx.context.responseHeaders,
+              ctx.context.authCookies.sessionToken.name,
+            );
+            const fallbackBodyToken =
+              ctx.context.returned &&
+              typeof ctx.context.returned === "object" &&
+              "token" in ctx.context.returned &&
+              typeof ctx.context.returned.token === "string"
+                ? ctx.context.returned.token
+                : null;
+            const rotatedToken =
+              cookieToken ??
+              ctx.context.newSession?.session.token ??
+              fallbackBodyToken;
+
+            if (rotatedToken) {
+              await db
+                .update(sessionTable)
+                .set({
+                  mfaVerifiedAt: preserved.mfaVerifiedAt,
+                  authMethod: preserved.authMethod,
+                })
+                .where(eq(sessionTable.token, rotatedToken));
+            }
+          }
         }
 
         // Stamp mfaVerifiedAt & authMethod after TOTP, backup code, or passkey verification

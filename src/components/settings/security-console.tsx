@@ -118,6 +118,21 @@ function authMethodLabel(method: string | null): string {
   }
 }
 
+const SESSION_NOT_FRESH_MESSAGE =
+  "Masuk ulang diperlukan untuk aksi keamanan ini. Silakan keluar lalu masuk kembali, lalu ulangi.";
+
+function isSessionNotFreshError(
+  error: { status?: number; code?: string; message?: string } | null | undefined,
+): boolean {
+  if (!error) {
+    return false;
+  }
+  return (
+    error.code === "SESSION_NOT_FRESH" ||
+    (error.status === 403 && /fresh/i.test(error.message ?? ""))
+  );
+}
+
 export function SecurityConsole({
   brandName,
   minPasswordLength,
@@ -204,18 +219,20 @@ export function SecurityConsole({
   const isExternal = user.userType === "external";
   const otherSessionCount = sessions.filter((s) => !s.isCurrent).length;
 
-  async function refreshSessions() {
+  async function refreshSessions(): Promise<boolean> {
     try {
       const res = await fetch("/api/account/sessions", { cache: "no-store" });
       if (!res.ok) {
-        return;
+        return false;
       }
       const data = (await res.json()) as { sessions?: SecuritySessionItem[] };
-      if (Array.isArray(data.sessions)) {
-        setSessions(data.sessions);
+      if (!Array.isArray(data.sessions)) {
+        return false;
       }
+      setSessions(data.sessions);
+      return true;
     } catch {
-      // ignore transient reload error
+      return false;
     }
   }
 
@@ -247,10 +264,12 @@ export function SecurityConsole({
 
     setPasswordLoading(true);
     try {
+      // Keep Better Auth from rotating the current session without OAuth token cleanup;
+      // revoke other sessions & their OAuth tokens via DELETE /api/account/sessions.
       const result = await authClient.changePassword({
         currentPassword,
         newPassword,
-        revokeOtherSessions: revokeOthersOnPasswordChange,
+        revokeOtherSessions: false,
       });
 
       if (result.error) {
@@ -265,14 +284,33 @@ export function SecurityConsole({
       setCurrentPassword("");
       setNewPassword("");
       setConfirmPassword("");
-      setPasswordNotice({
-        tone: "success",
-        message: revokeOthersOnPasswordChange
-          ? "Kata sandi berhasil diperbarui dan sesi perangkat lain telah dicabut."
-          : "Kata sandi berhasil diperbarui.",
-      });
+
       if (revokeOthersOnPasswordChange) {
-        await refreshSessions();
+        const revokeRes = await fetch("/api/account/sessions", {
+          method: "DELETE",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ revokeOthers: true }),
+        });
+        if (!revokeRes.ok) {
+          setPasswordNotice({
+            tone: "error",
+            message:
+              "Kata sandi berhasil diperbarui, tetapi sesi perangkat lain gagal dicabut. Cabut manual melalui bagian Sesi Aktif di bawah.",
+          });
+          return;
+        }
+        const refreshed = await refreshSessions();
+        setPasswordNotice({
+          tone: "success",
+          message: refreshed
+            ? "Kata sandi berhasil diperbarui dan sesi perangkat lain telah dicabut."
+            : "Kata sandi berhasil diperbarui dan sesi perangkat lain telah dicabut. Muat ulang halaman untuk memperbarui daftar sesi.",
+        });
+      } else {
+        setPasswordNotice({
+          tone: "success",
+          message: "Kata sandi berhasil diperbarui.",
+        });
       }
     } catch {
       setPasswordNotice({
@@ -541,8 +579,9 @@ export function SecurityConsole({
       if (result.error) {
         setPasskeyNotice({
           tone: "error",
-          message:
-            "Pendaftaran Passkey dibatalkan atau gagal. Pastikan perangkat mendukung biometrik / kunci keamanan.",
+          message: isSessionNotFreshError(result.error)
+            ? SESSION_NOT_FRESH_MESSAGE
+            : "Pendaftaran Passkey dibatalkan atau gagal. Pastikan perangkat mendukung biometrik / kunci keamanan.",
         });
         return;
       }
@@ -577,7 +616,20 @@ export function SecurityConsole({
         body: JSON.stringify({ id, name: trimmed }),
       });
       if (!res.ok) {
-        setPasskeyNotice({ tone: "error", message: "Gagal mengubah nama Passkey." });
+        const errJson = (await res.json().catch(() => ({}))) as {
+          code?: string;
+          message?: string;
+        };
+        setPasskeyNotice({
+          tone: "error",
+          message: isSessionNotFreshError({
+            status: res.status,
+            code: errJson.code,
+            message: errJson.message,
+          })
+            ? SESSION_NOT_FRESH_MESSAGE
+            : "Gagal mengubah nama Passkey.",
+        });
         return;
       }
       setEditingPasskeyId(null);
@@ -601,7 +653,20 @@ export function SecurityConsole({
         body: JSON.stringify({ id }),
       });
       if (!res.ok) {
-        setPasskeyNotice({ tone: "error", message: "Gagal menghapus Passkey." });
+        const errJson = (await res.json().catch(() => ({}))) as {
+          code?: string;
+          message?: string;
+        };
+        setPasskeyNotice({
+          tone: "error",
+          message: isSessionNotFreshError({
+            status: res.status,
+            code: errJson.code,
+            message: errJson.message,
+          })
+            ? SESSION_NOT_FRESH_MESSAGE
+            : "Gagal menghapus Passkey.",
+        });
         return;
       }
       setPasskeys((prev) => prev.filter((item) => item.id !== id));
@@ -626,8 +691,9 @@ export function SecurityConsole({
       if (result.error) {
         setGoogleNotice({
           tone: "error",
-          message:
-            "Tidak dapat memutuskan tautan Google saat ini. Coba masuk ulang lalu ulangi.",
+          message: isSessionNotFreshError(result.error)
+            ? SESSION_NOT_FRESH_MESSAGE
+            : "Tidak dapat memutuskan tautan Google saat ini. Coba masuk ulang lalu ulangi.",
         });
         return;
       }

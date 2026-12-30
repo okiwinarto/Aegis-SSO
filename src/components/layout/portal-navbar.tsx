@@ -66,6 +66,7 @@ export function PortalNavbar({ brandName, user }: PortalNavbarProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
   const [signingOutAll, setSigningOutAll] = useState(false);
+  const [signOutError, setSignOutError] = useState<string | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
 
   const isAdmin =
@@ -121,25 +122,39 @@ export function PortalNavbar({ brandName, user }: PortalNavbarProps) {
   }, []);
 
   async function handleSignOut() {
+    setSignOutError(null);
     setSigningOut(true);
     try {
       await authClient.signOut();
-    } finally {
       router.push("/login");
       router.refresh();
+    } catch {
+      setSignOutError("Gagal keluar. Silakan coba lagi.");
+      setSigningOut(false);
     }
   }
 
   async function handleGlobalSignOut() {
+    setSignOutError(null);
     setSigningOutAll(true);
     try {
-      await fetch("/api/account/sign-out-all", {
+      const res = await fetch("/api/account/sign-out-all", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
       });
-    } finally {
+      if (!res.ok) {
+        const json = (await res.json().catch(() => ({}))) as { error?: string };
+        setSignOutError(
+          json.error ?? "Gagal mengeluarkan semua sesi. Silakan coba lagi.",
+        );
+        setSigningOutAll(false);
+        return;
+      }
       router.push("/login");
       router.refresh();
+    } catch {
+      setSignOutError("Gagal terhubung ke server. Silakan coba lagi.");
+      setSigningOutAll(false);
     }
   }
 
@@ -266,6 +281,14 @@ export function PortalNavbar({ brandName, user }: PortalNavbarProps) {
                 </div>
 
                 <div className="border-t border-[var(--border)] pt-1">
+                  {signOutError ? (
+                    <p
+                      role="alert"
+                      className="mx-2 my-1.5 rounded-lg border border-[var(--danger-border)] bg-[var(--danger-soft)] px-2.5 py-1.5 text-[11px] leading-snug text-[var(--danger-ink)]"
+                    >
+                      {signOutError}
+                    </p>
+                  ) : null}
                   <button
                     type="button"
                     role="menuitem"
