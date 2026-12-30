@@ -1,3 +1,4 @@
+import { makeSignature } from "better-auth/crypto";
 import { describe, expect, it, vi } from "vitest";
 import {
   extractAuthorizeParams,
@@ -8,6 +9,11 @@ import {
   stripSessionCookiesFromHeaders,
   validateInviteOnlyUserAccess,
 } from "@/lib/auth/mfa-gate";
+import {
+  extractPendingVerifyNextPath,
+  resolveLoginNextPath,
+} from "@/lib/auth/oauth-return";
+import { buildTwoFactorRedirectUrl } from "@/lib/auth/redirects";
 
 describe("shouldInterceptForMandatoryTotp", () => {
   it("intercepts magic-link, email-otp, and google callback when twoFactorEnabled is true", () => {
@@ -330,5 +336,176 @@ describe("cookie and redirect helpers", () => {
     expect(direct.nextPath).toBe(
       "/api/auth/oauth2/authorize?client_id=direct-app&scope=openid%20email",
     );
+  });
+});
+
+async function signOAuthLoginQuery(
+  rawEntries: Record<string, string>,
+  secret: string,
+  expOffsetSeconds = 600,
+): Promise<Record<string, string | string[]>> {
+  const params = new URLSearchParams(rawEntries);
+  params.set("exp", String(Math.floor(Date.now() / 1000) + expOffsetSeconds));
+  params.set("ba_iat", String(Date.now()));
+  const paramNames = [...new Set([...params.keys(), "ba_param"])].sort();
+  for (const name of paramNames) {
+    params.append("ba_param", name);
+  }
+  const canonical = new URLSearchParams(
+    [...params.entries()].sort(([ka, va], [kb, vb]) =>
+      ka < kb ? -1 : ka > kb ? 1 : va < vb ? -1 : va > vb ? 1 : 0,
+    ),
+  );
+  const sig = await makeSignature(canonical.toString(), secret);
+  params.set("sig", sig);
+
+  const out: Record<string, string | string[]> = {};
+  for (const [key, value] of params.entries()) {
+    const existing = out[key];
+    if (existing === undefined) {
+      out[key] = value;
+    } else if (Array.isArray(existing)) {
+      existing.push(value);
+    } else {
+      out[key] = [existing, value];
+    }
+  }
+  return out;
+}
+
+describe("SP-initiated OIDC return path helpers", () => {
+  const secret = "test-oauth-query-signing-secret-32-chars";
+
+  it("reconstructs /api/auth/oauth2/authorize?next from validly signed OAuth query and strips internal params", async () => {
+    const signedParams = await signOAuthLoginQuery(
+      {
+        response_type: "code",
+        client_id: "portal-crm",
+        redirect_uri: "https://crm.example.test/auth/callback",
+        scope: "openid profile email",
+        state: "csrf-state-1",
+        code_challenge: "challenge-xyz",
+        code_challenge_method: "S256",
+        ba_pl: "sess-1",
+        ba_qp: "1",
+      },
+      secret,
+    );
+
+    const safeNext = await resolveLoginNextPath(signedParams, { secret });
+    expect(safeNext.startsWith("/api/auth/oauth2/authorize?")).toBe(true);
+    const parsed = new URL(safeNext, "http://sso.local");
+    expect(parsed.searchParams.get("client_id")).toBe("portal-crm");
+    expect(parsed.searchParams.get("response_type")).toBe("code");
+    expect(parsed.searchParams.get("redirect_uri")).toBe(
+      "https://crm.example.test/auth/callback",
+    );
+    expect(parsed.searchParams.get("code_challenge")).toBe("challenge-xyz");
+    expect(parsed.searchParams.get("sig")).toBeNull();
+    expect(parsed.searchParams.get("exp")).toBeNull();
+    expect(parsed.searchParams.get("ba_iat")).toBeNull();
+    expect(parsed.searchParams.get("ba_pl")).toBeNull();
+    expect(parsed.searchParams.get("ba_param")).toBeNull();
+    expect(parsed.searchParams.get("ba_qp")).toBeNull();
+  });
+
+  it("falls back to /portal when signed OAuth params are tampered, expired, or unsigned", async () => {
+    const tampered = await signOAuthLoginQuery(
+      {
+        response_type: "code",
+        client_id: "portal-crm",
+        redirect_uri: "https://crm.example.test/auth/callback",
+      },
+      secret,
+    );
+    tampered.redirect_uri = "https://evil.example.test/steal";
+    expect(await resolveLoginNextPath(tampered, { secret })).toBe("/portal");
+
+    const expired = await signOAuthLoginQuery(
+      {
+        response_type: "code",
+        client_id: "portal-crm",
+        redirect_uri: "https://crm.example.test/auth/callback",
+      },
+      secret,
+      -60,
+    );
+    expect(await resolveLoginNextPath(expired, { secret })).toBe("/portal");
+
+    expect(
+      await resolveLoginNextPath(
+        {
+          response_type: "code",
+          client_id: "portal-crm",
+          redirect_uri: "https://crm.example.test/auth/callback",
+        },
+        { secret },
+      ),
+    ).toBe("/portal");
+  });
+
+  it("preserves safe ?next= in onTwoFactorRedirect URL builder and rejects open redirects", () => {
+    expect(
+      buildTwoFactorRedirectUrl(
+        "?next=%2Fapi%2Fauth%2Foauth2%2Fauthorize%3Fclient_id%3Dcrm",
+        null,
+      ),
+    ).toBe(
+      "/login/verify-2fa?next=%2Fapi%2Fauth%2Foauth2%2Fauthorize%3Fclient_id%3Dcrm",
+    );
+    expect(
+      buildTwoFactorRedirectUrl(
+        "?client_id=crm&sig=abc",
+        "/api/auth/oauth2/authorize?client_id=crm",
+      ),
+    ).toBe(
+      "/login/verify-2fa?next=%2Fapi%2Fauth%2Foauth2%2Fauthorize%3Fclient_id%3Dcrm",
+    );
+    expect(buildTwoFactorRedirectUrl("?next=https://evil.example", null)).toBe(
+      "/login/verify-2fa",
+    );
+    expect(buildTwoFactorRedirectUrl("?next=%2Fportal", "/portal")).toBe(
+      "/login/verify-2fa",
+    );
+  });
+
+  it("extracts safe relative pending next paths for Magic Link and Google OAuth intercepts", () => {
+    const appUrl = "https://sso.oki.test";
+
+    const googleHeaders = new Headers({
+      location:
+        "https://sso.oki.test/api/auth/oauth2/authorize?client_id=app-1&state=s1",
+    });
+    expect(
+      extractPendingVerifyNextPath(
+        { context: { responseHeaders: googleHeaders } },
+        appUrl,
+      ),
+    ).toBe("/api/auth/oauth2/authorize?client_id=app-1&state=s1");
+
+    expect(
+      extractPendingVerifyNextPath(
+        {
+          context: {},
+          query: {
+            callbackURL: "/api/auth/oauth2/authorize?client_id=app-2",
+          },
+        },
+        appUrl,
+      ),
+    ).toBe("/api/auth/oauth2/authorize?client_id=app-2");
+
+    expect(
+      extractPendingVerifyNextPath(
+        {
+          context: {
+            responseHeaders: new Headers({
+              location: "https://evil.example/phish",
+            }),
+          },
+        },
+        appUrl,
+      ),
+    ).toBeNull();
   });
 });

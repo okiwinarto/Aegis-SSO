@@ -13,7 +13,12 @@ import { nextCookies } from "better-auth/next-js";
 import { emailOTP, jwt, magicLink, twoFactor } from "better-auth/plugins";
 import { eq } from "drizzle-orm";
 import { db, schema } from "@/db";
-import { session as sessionTable, user as userTable, type UserType } from "@/db/schema";
+import {
+  portalApps,
+  session as sessionTable,
+  user as userTable,
+  type UserType,
+} from "@/db/schema";
 import {
   getUserAppAccess as defaultGetUserAppAccess,
   recordSessionAppGrant,
@@ -37,6 +42,16 @@ import {
   stripSessionCookiesFromHeaders,
   validateInviteOnlyUserAccess,
 } from "./mfa-gate";
+import {
+  buildCustomIdTokenClaims,
+  decodeJwtSubClaim,
+  extractAuthorizeRedirectUrl,
+  extractOAuthTokenClientId,
+  extractPendingVerifyNextPath,
+  hasSuperAdminMfaPrivilege,
+  isBlockedOAuthManagementPath,
+  isSuccessfulAuthorizeCodeRedirect,
+} from "./oauth-return";
 
 const TWO_FACTOR_COOKIE_NAME = "two_factor";
 const TWO_FACTOR_COOKIE_MAX_AGE = 600;
@@ -73,16 +88,78 @@ const MFA_STAMP_AUTH_METHOD: Record<string, string> = {
   "/passkey/verify-authentication": "passkey",
 };
 
+const LOGIN_FAILURE_METHOD: Record<string, string> = {
+  "/sign-in/email": "password",
+  "/sign-in/email-otp": "email_otp",
+  "/magic-link/verify": "magic_link",
+  "/passkey/verify-authentication": "passkey",
+};
+
+interface PendingAuthorizeGrant {
+  sessionId: string;
+  userId: string;
+  appId: string;
+  oauthClientId: string;
+  role: string;
+  source: string;
+  reqMeta: ReturnType<typeof getRequestMeta>;
+}
+
 const pendingChangePasswordMfa = new WeakMap<
   object,
   { mfaVerifiedAt: Date; authMethod: string | null }
 >();
+
+const pendingAuthorizeGrants = new WeakMap<object, PendingAuthorizeGrant>();
+
+const pendingTotpEnrollments = new WeakMap<object, { userId: string }>();
 
 function getHookRequestKey(ctx: {
   request?: Request;
   context: object;
 }): object {
   return ctx.request ?? ctx.context;
+}
+
+function inspectReturnedError(returned: unknown): {
+  isError: boolean;
+  code: string | null;
+} {
+  if (returned instanceof APIError) {
+    const body = returned.body as
+      | { code?: unknown; error?: unknown }
+      | undefined;
+    const rawCode =
+      typeof body?.code === "string"
+        ? body.code
+        : typeof body?.error === "string"
+          ? body.error
+          : null;
+    return {
+      isError: returned.statusCode >= 400,
+      code: rawCode ? rawCode.slice(0, 64) : null,
+    };
+  }
+  if (
+    returned &&
+    typeof returned === "object" &&
+    "statusCode" in returned &&
+    typeof (returned as { statusCode?: unknown }).statusCode === "number" &&
+    (returned as { statusCode: number }).statusCode >= 400
+  ) {
+    const body = (returned as { body?: { code?: unknown; error?: unknown } }).body;
+    const rawCode =
+      typeof body?.code === "string"
+        ? body.code
+        : typeof body?.error === "string"
+          ? body.error
+          : null;
+    return {
+      isError: true,
+      code: rawCode ? rawCode.slice(0, 64) : null,
+    };
+  }
+  return { isError: false, code: null };
 }
 
 export interface SsoOidcClaims {
@@ -376,11 +453,32 @@ function createAuthInstance() {
           });
         }
 
+        // Hard-block raw Better Auth OAuth2 client/resource management & consent endpoints
+        if (isBlockedOAuthManagementPath(path)) {
+          throw new APIError("FORBIDDEN", {
+            code: "FORBIDDEN",
+            message: "Endpoint tidak tersedia.",
+          });
+        }
+
         // TOTP 2FA is mandatory; only admins may reset a user's 2FA enrollment
         if (DISABLED_TWO_FACTOR_SELF_PATHS.has(path)) {
           throw new APIError("FORBIDDEN", {
             message: "Two-factor authentication is mandatory and cannot be disabled.",
           });
+        }
+
+        // Track initial TOTP enrollment BEFORE STRIP_TRUST_DEVICE_PATHS returns early
+        if (path === "/two-factor/verify-totp") {
+          const current = await getSessionFromCtx(ctx);
+          const currentUser = current?.user as
+            | { id?: string; twoFactorEnabled?: boolean | null }
+            | undefined;
+          if (currentUser?.id && currentUser.twoFactorEnabled !== true) {
+            pendingTotpEnrollments.set(getHookRequestKey(ctx), {
+              userId: currentUser.id,
+            });
+          }
         }
 
         // Disable 30-day "trust device" bypass on all 2FA verification endpoints
@@ -592,29 +690,52 @@ function createAuthInstance() {
             });
           }
 
-          await recordSessionAppGrant({
+          pendingAuthorizeGrants.set(getHookRequestKey(ctx), {
             sessionId: currentSession.id,
             userId: currentUser.id,
             appId: resolved.app.id,
             oauthClientId: clientId,
-          });
-          await writeAuditLog({
-            eventType: "oidc.authorize.granted",
-            actorUserId: currentUser.id,
-            targetUserId: currentUser.id,
-            appId: resolved.app.id,
-            ...reqMeta,
-            outcome: "success",
-            metadata: {
-              oauthClientId: clientId,
-              role: resolved.access.role,
-              source: resolved.access.source,
-            },
+            role: resolved.access.role,
+            source: resolved.access.source,
+            reqMeta,
           });
         }
       }),
       after: createAuthMiddleware(async (ctx) => {
         const path = ctx.path ?? "";
+        const reqKey = getHookRequestKey(ctx);
+        const reqMeta = getRequestMeta(getHeadersFromCtx(ctx));
+
+        // Only record session_app_grants & oidc.authorize.granted on a real code= redirect (never on error=/400)
+        if (path === "/oauth2/authorize") {
+          const pendingGrant = pendingAuthorizeGrants.get(reqKey);
+          pendingAuthorizeGrants.delete(reqKey);
+
+          if (pendingGrant) {
+            const redirectUrl = extractAuthorizeRedirectUrl(ctx);
+            if (isSuccessfulAuthorizeCodeRedirect(redirectUrl)) {
+              await recordSessionAppGrant({
+                sessionId: pendingGrant.sessionId,
+                userId: pendingGrant.userId,
+                appId: pendingGrant.appId,
+                oauthClientId: pendingGrant.oauthClientId,
+              });
+              await writeAuditLog({
+                eventType: "oidc.authorize.granted",
+                actorUserId: pendingGrant.userId,
+                targetUserId: pendingGrant.userId,
+                appId: pendingGrant.appId,
+                ...pendingGrant.reqMeta,
+                outcome: "success",
+                metadata: {
+                  oauthClientId: pendingGrant.oauthClientId,
+                  role: pendingGrant.role,
+                  source: pendingGrant.source,
+                },
+              });
+            }
+          }
+        }
 
         // Never leave a trust_device cookie on the client
         if (ctx.context.responseHeaders) {
@@ -701,7 +822,11 @@ function createAuthInstance() {
               ctx.context.returned.statusCode < 400);
 
           if (isRedirectFlow) {
-            return ctx.redirect("/login/verify-2fa");
+            const pendingNext = extractPendingVerifyNextPath(ctx, env.APP_URL);
+            const target = pendingNext
+              ? `/login/verify-2fa?next=${encodeURIComponent(pendingNext)}`
+              : "/login/verify-2fa";
+            return ctx.redirect(target);
           }
 
           return ctx.json({
@@ -712,13 +837,12 @@ function createAuthInstance() {
 
         // Preserve mfaVerifiedAt & authMethod when /change-password rotates the active session
         if (path === "/change-password") {
-          const reqKey = getHookRequestKey(ctx);
           const preserved = pendingChangePasswordMfa.get(reqKey);
           pendingChangePasswordMfa.delete(reqKey);
 
-          const isErrorResponse =
-            ctx.context.returned instanceof APIError &&
-            ctx.context.returned.statusCode >= 400;
+          const { isError: isErrorResponse } = inspectReturnedError(
+            ctx.context.returned,
+          );
           if (preserved && !isErrorResponse) {
             const cookieToken = readSetCookieValue(
               ctx.context.responseHeaders,
@@ -748,13 +872,44 @@ function createAuthInstance() {
           }
         }
 
-        // Stamp mfaVerifiedAt & authMethod after TOTP, backup code, or passkey verification
+        // Stamp mfaVerifiedAt & authMethod and emit auth/MFA audit events
         const authMethod = MFA_STAMP_AUTH_METHOD[path];
         if (authMethod) {
-          const isErrorResponse =
-            ctx.context.returned instanceof APIError &&
-            ctx.context.returned.statusCode >= 400;
-          if (!isErrorResponse) {
+          const { isError: isErrorResponse, code: errorCode } =
+            inspectReturnedError(ctx.context.returned);
+          const pendingEnrollment =
+            path === "/two-factor/verify-totp"
+              ? pendingTotpEnrollments.get(reqKey)
+              : undefined;
+          if (path === "/two-factor/verify-totp") {
+            pendingTotpEnrollments.delete(reqKey);
+          }
+
+          if (isErrorResponse) {
+            if (authMethod === "totp" || authMethod === "backup_code") {
+              await writeAuditLog({
+                eventType: "auth.mfa.failed",
+                actorUserId: pendingEnrollment?.userId ?? null,
+                targetUserId: pendingEnrollment?.userId ?? null,
+                ...reqMeta,
+                outcome: "failed",
+                metadata: {
+                  method: authMethod,
+                  ...(errorCode ? { code: errorCode } : {}),
+                },
+              });
+            } else {
+              await writeAuditLog({
+                eventType: "auth.login.failed",
+                ...reqMeta,
+                outcome: "failed",
+                metadata: {
+                  method: authMethod,
+                  ...(errorCode ? { code: errorCode } : {}),
+                },
+              });
+            }
+          } else {
             const cookieToken = readSetCookieValue(
               ctx.context.responseHeaders,
               ctx.context.authCookies.sessionToken.name,
@@ -771,14 +926,141 @@ function createAuthInstance() {
               ctx.context.newSession?.session.token ??
               fallbackBodyToken;
 
+            let actorUserId: string | null =
+              ctx.context.newSession?.user.id ??
+              (ctx.context.returned &&
+              typeof ctx.context.returned === "object" &&
+              "user" in ctx.context.returned &&
+              ctx.context.returned.user &&
+              typeof (ctx.context.returned.user as { id?: unknown }).id ===
+                "string"
+                ? (ctx.context.returned.user as { id: string }).id
+                : null) ??
+              pendingEnrollment?.userId ??
+              null;
+
             if (sessionToken) {
-              await db
+              const updatedRows = await db
                 .update(sessionTable)
                 .set({
                   mfaVerifiedAt: new Date(),
                   authMethod,
                 })
-                .where(eq(sessionTable.token, sessionToken));
+                .where(eq(sessionTable.token, sessionToken))
+                .returning({ userId: sessionTable.userId });
+              if (!actorUserId && updatedRows[0]?.userId) {
+                actorUserId = updatedRows[0].userId;
+              }
+            }
+
+            if (pendingEnrollment) {
+              await writeAuditLog({
+                eventType: "auth.mfa.enrolled",
+                actorUserId,
+                targetUserId: actorUserId,
+                ...reqMeta,
+                outcome: "success",
+                metadata: { method: "totp" },
+              });
+            }
+
+            if (authMethod === "totp" || authMethod === "backup_code") {
+              await writeAuditLog({
+                eventType: "auth.mfa.verified",
+                actorUserId,
+                targetUserId: actorUserId,
+                ...reqMeta,
+                outcome: "success",
+                metadata: { method: authMethod },
+              });
+            }
+
+            if (!pendingEnrollment) {
+              await writeAuditLog({
+                eventType: "auth.login.success",
+                actorUserId,
+                targetUserId: actorUserId,
+                ...reqMeta,
+                outcome: "success",
+                metadata: { method: authMethod },
+              });
+            }
+          }
+        } else {
+          // Emit auth.login.failed on failed primary sign-in endpoints (never log credentials/tokens)
+          const loginFailureMethod = LOGIN_FAILURE_METHOD[path];
+          if (loginFailureMethod) {
+            const { isError: isErrorResponse, code: errorCode } =
+              inspectReturnedError(ctx.context.returned);
+            if (isErrorResponse) {
+              await writeAuditLog({
+                eventType: "auth.login.failed",
+                ...reqMeta,
+                outcome: "failed",
+                metadata: {
+                  method: loginFailureMethod,
+                  ...(errorCode ? { code: errorCode } : {}),
+                },
+              });
+            }
+          }
+        }
+
+        // Emit oidc.token.issued on successful /oauth2/token responses without logging raw tokens
+        if (path === "/oauth2/token") {
+          const { isError: isErrorResponse } = inspectReturnedError(
+            ctx.context.returned,
+          );
+          if (!isErrorResponse && ctx.context.returned && typeof ctx.context.returned === "object") {
+            const tokenRes = ctx.context.returned as {
+              id_token?: unknown;
+              access_token?: unknown;
+              scope?: unknown;
+            };
+            const hasIssuedToken =
+              typeof tokenRes.access_token === "string" ||
+              typeof tokenRes.id_token === "string";
+            if (hasIssuedToken) {
+              const oauthClientId = extractOAuthTokenClientId(ctx);
+              const userId = decodeJwtSubClaim(tokenRes.id_token);
+              let appId: string | null = null;
+              if (oauthClientId) {
+                try {
+                  const [appRow] = await db
+                    .select({ id: portalApps.id })
+                    .from(portalApps)
+                    .where(eq(portalApps.oauthClientId, oauthClientId))
+                    .limit(1);
+                  appId = appRow?.id ?? null;
+                } catch {
+                  appId = null;
+                }
+              }
+              const grantType =
+                ctx.body &&
+                typeof ctx.body === "object" &&
+                typeof (ctx.body as { grant_type?: unknown }).grant_type ===
+                  "string"
+                  ? (ctx.body as { grant_type: string }).grant_type.slice(0, 64)
+                  : null;
+              const scope =
+                typeof tokenRes.scope === "string"
+                  ? tokenRes.scope.slice(0, 256)
+                  : null;
+
+              await writeAuditLog({
+                eventType: "oidc.token.issued",
+                actorUserId: userId,
+                targetUserId: userId,
+                appId,
+                ...reqMeta,
+                outcome: "success",
+                metadata: {
+                  ...(oauthClientId ? { oauthClientId } : {}),
+                  ...(grantType ? { grantType } : {}),
+                  ...(scope ? { scope } : {}),
+                },
+              });
             }
           }
         }
@@ -876,6 +1158,12 @@ function createAuthInstance() {
         allowDynamicClientRegistration: false,
         allowUnauthenticatedClientRegistration: false,
         clientRegistrationRequirePKCE: true,
+        clientPrivileges: ({ user: privUser, session: privSession }) =>
+          hasSuperAdminMfaPrivilege({ user: privUser, session: privSession }),
+        resourcePrivileges: ({ user: privUser, session: privSession }) =>
+          hasSuperAdminMfaPrivilege({ user: privUser, session: privSession }),
+        customIdTokenClaims: ({ user: tokenUser, scopes }) =>
+          buildCustomIdTokenClaims({ user: tokenUser, scopes }),
         advertisedMetadata: {
           scopes_supported: ["openid", "profile", "email"],
           claims_supported: [

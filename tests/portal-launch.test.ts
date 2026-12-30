@@ -12,22 +12,42 @@ const mockWriteAuditLog = vi.hoisted(() => vi.fn());
 const mockVerifyPassword = vi.hoisted(() => vi.fn());
 const mockViewBackupCodes = vi.hoisted(() => vi.fn());
 const mockGetEnv = vi.hoisted(() =>
-  vi.fn(() => ({
-    NODE_ENV: "test",
-    APP_URL: "https://sso.oki.local",
-    DATABASE_URL: "postgres://user:pass@localhost:5432/test",
-    BETTER_AUTH_SECRET: "a".repeat(32),
-    SSO_BRAND_NAME: "SSO Oki",
-    ACCESS_TOKEN_TTL_SECONDS: 900,
-    SESSION_IDLE_SECONDS: 86400,
-    SESSION_MAX_AGE_SECONDS: 604800,
-    MAIL_TRANSPORT: "smtp",
-    MAIL_FROM: "SSO Oki <noreply@sso.oki.local>",
-    SMTP_PORT: 587,
-    SMTP_SECURE: false,
-    RP_ID: "sso.oki.local",
-    RP_NAME: "SSO Oki",
-  })),
+  vi.fn(
+    (): {
+      NODE_ENV: string;
+      APP_URL: string;
+      DATABASE_URL: string;
+      BETTER_AUTH_SECRET: string;
+      SSO_BRAND_NAME: string;
+      ACCESS_TOKEN_TTL_SECONDS: number;
+      SESSION_IDLE_SECONDS: number;
+      SESSION_MAX_AGE_SECONDS: number;
+      MAIL_TRANSPORT: string;
+      MAIL_FROM: string;
+      SMTP_HOST?: string;
+      SMTP_PORT: number;
+      SMTP_SECURE: boolean;
+      SMTP_USER?: string;
+      SMTP_PASS?: string;
+      RP_ID: string;
+      RP_NAME: string;
+    } => ({
+      NODE_ENV: "test",
+      APP_URL: "https://sso.oki.local",
+      DATABASE_URL: "postgres://user:pass@localhost:5432/test",
+      BETTER_AUTH_SECRET: "a".repeat(32),
+      SSO_BRAND_NAME: "SSO Oki",
+      ACCESS_TOKEN_TTL_SECONDS: 900,
+      SESSION_IDLE_SECONDS: 86400,
+      SESSION_MAX_AGE_SECONDS: 604800,
+      MAIL_TRANSPORT: "smtp",
+      MAIL_FROM: "SSO Oki <noreply@sso.oki.local>",
+      SMTP_PORT: 587,
+      SMTP_SECURE: false,
+      RP_ID: "sso.oki.local",
+      RP_NAME: "SSO Oki",
+    }),
+  ),
 );
 
 const mockDb = vi.hoisted(() => ({
@@ -71,6 +91,19 @@ vi.mock("@/lib/audit", () => ({
   writeAuditLog: mockWriteAuditLog,
 }));
 
+const mockSendMail = vi.hoisted(() => vi.fn().mockResolvedValue({ messageId: "m1" }));
+const mockCreateTransport = vi.hoisted(() =>
+  vi.fn(() => ({
+    sendMail: mockSendMail,
+  })),
+);
+
+vi.mock("nodemailer", () => ({
+  default: {
+    createTransport: mockCreateTransport,
+  },
+}));
+
 vi.mock("@/lib/env", () => ({
   getEnv: mockGetEnv,
 }));
@@ -80,6 +113,7 @@ vi.mock("@/db", () => ({
 }));
 
 import { loadLaunchTarget } from "@/lib/portal/launch";
+import { sendTransactionalEmail } from "@/lib/mail/mailer";
 import { POST as backupCodesPost } from "@/app/api/account/backup-codes/route";
 import { POST as rotate2faPost } from "@/app/api/account/rotate-2fa/route";
 import {
@@ -757,6 +791,100 @@ describe("POST /api/account/backup-codes", () => {
       expect.objectContaining({
         eventType: "user.backup_codes.viewed",
         outcome: "success",
+      }),
+    );
+  });
+
+  it("keys rate limit strictly by userId even when X-Forwarded-For changes", async () => {
+    mockGetVerifiedSession
+      .mockResolvedValueOnce(makeAuthenticatedSession())
+      .mockResolvedValueOnce(makeAuthenticatedSession());
+    mockVerifyPassword
+      .mockResolvedValueOnce({ status: false })
+      .mockResolvedValueOnce({ status: false });
+
+    const req1 = new NextRequest("https://sso.oki.local/api/account/backup-codes", {
+      method: "POST",
+      headers: {
+        origin: "https://sso.oki.local",
+        "content-type": "application/json",
+        "x-forwarded-for": "198.51.100.1",
+      },
+      body: JSON.stringify({ password: "WrongPassword1!" }),
+    });
+    const req2 = new NextRequest("https://sso.oki.local/api/account/backup-codes", {
+      method: "POST",
+      headers: {
+        origin: "https://sso.oki.local",
+        "content-type": "application/json",
+        "x-forwarded-for": "203.0.113.99",
+      },
+      body: JSON.stringify({ password: "WrongPassword2!" }),
+    });
+
+    await backupCodesPost(req1);
+    await backupCodesPost(req2);
+
+    expect(mockDb.execute).toHaveBeenCalledTimes(2);
+    const extractParamValues = (sqlObj: { queryChunks: unknown[] }) =>
+      sqlObj.queryChunks.flatMap((chunk) => {
+        if (typeof chunk === "string" || typeof chunk === "number") {
+          return [chunk];
+        }
+        if (chunk && typeof chunk === "object" && "value" in chunk && "encoder" in chunk) {
+          return [(chunk as { value: unknown }).value];
+        }
+        return [];
+      });
+
+    const firstParams = extractParamValues(mockDb.execute.mock.calls[0]![0]);
+    const secondParams = extractParamValues(mockDb.execute.mock.calls[1]![0]);
+    expect(firstParams).toContain("backup_codes:usr_1");
+    expect(secondParams).toContain("backup_codes:usr_1");
+    expect(firstParams).not.toContain("198.51.100.1");
+    expect(secondParams).not.toContain("203.0.113.99");
+  });
+});
+
+describe("sendTransactionalEmail SMTP timeouts", () => {
+  it("configures connectionTimeout, greetingTimeout, and socketTimeout on nodemailer transport", async () => {
+    mockCreateTransport.mockClear();
+    mockSendMail.mockClear();
+    mockGetEnv.mockReturnValueOnce({
+      NODE_ENV: "production",
+      APP_URL: "https://sso.oki.local",
+      DATABASE_URL: "postgres://user:pass@localhost:5432/test",
+      BETTER_AUTH_SECRET: "a".repeat(32),
+      SSO_BRAND_NAME: "SSO Oki",
+      ACCESS_TOKEN_TTL_SECONDS: 900,
+      SESSION_IDLE_SECONDS: 86400,
+      SESSION_MAX_AGE_SECONDS: 604800,
+      MAIL_TRANSPORT: "smtp",
+      MAIL_FROM: "SSO Oki <noreply@sso.oki.local>",
+      SMTP_HOST: "smtp.hostinger.com",
+      SMTP_PORT: 465,
+      SMTP_SECURE: true,
+      SMTP_USER: "noreply@sso.oki.local",
+      SMTP_PASS: "smtp-pass",
+      RP_ID: "sso.oki.local",
+      RP_NAME: "SSO Oki",
+    });
+
+    await sendTransactionalEmail({
+      to: "user@team.id",
+      subject: "Test",
+      text: "Hello",
+      html: "<p>Hello</p>",
+    });
+
+    expect(mockCreateTransport).toHaveBeenCalledWith(
+      expect.objectContaining({
+        host: "smtp.hostinger.com",
+        port: 465,
+        secure: true,
+        connectionTimeout: 10_000,
+        greetingTimeout: 10_000,
+        socketTimeout: 15_000,
       }),
     );
   });

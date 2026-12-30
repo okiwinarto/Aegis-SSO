@@ -1,3 +1,4 @@
+import { APIError } from "better-auth/api";
 import { exportJWK, generateKeyPair, jwtVerify } from "jose";
 import { NextRequest } from "next/server";
 import { getTableColumns, getTableName, is, SQL, type Column } from "drizzle-orm";
@@ -990,7 +991,7 @@ import { redactAuditMetadata } from "@/lib/admin/queries";
 import { PolicyError } from "@/lib/access/policy";
 import { listPortalAppsForUser, recordSessionAppGrant } from "@/lib/access/service";
 import { writeAuditLog } from "@/lib/audit";
-import { OidcAccessDeniedError, buildOidcUserClaims } from "@/lib/auth";
+import { OidcAccessDeniedError, buildOidcUserClaims, getAuth } from "@/lib/auth";
 import { getVerifiedSession } from "@/lib/auth/mfa-gate";
 import {
   BACKCHANNEL_LOGOUT_EVENT_URI,
@@ -2056,5 +2057,468 @@ describe("SSO Oki end-to-end OIDC & security lifecycle", () => {
       appName: "Arsip Dokumen",
       outcome: "failed",
     });
+  });
+
+  it("Scenario 4: real auth instance enforces raw oauth2 endpoint blocks, customIdTokenClaims, authorize grant gating, verify-2fa next preservation, and core auth/MFA/token audit logs", async () => {
+    const previousAuth = globalThis.__ssoOkiAuth;
+    globalThis.__ssoOkiAuth = undefined;
+    mockGetEnv.mockReturnValue({
+      APP_URL,
+      SSO_BRAND_NAME: "SSO Oki",
+      NODE_ENV: "production",
+      BETTER_AUTH_SECRET: "test-secret-must-be-at-least-32-characters-long",
+      ACCESS_TOKEN_TTL_SECONDS: 900,
+      SESSION_IDLE_SECONDS: 86_400,
+      SESSION_MAX_AGE_SECONDS: 604_800,
+      MAIL_TRANSPORT: "smtp",
+      MAIL_FROM: "SSO Oki <noreply@sso.oki.test>",
+      SMTP_HOST: "smtp.hostinger.com",
+      SMTP_PORT: 465,
+      SMTP_SECURE: true,
+      RP_ID: "sso.oki.test",
+      RP_NAME: "SSO Oki",
+    });
+
+    try {
+      const authInstance = getAuth();
+      const beforeHook = authInstance.options.hooks!.before!;
+      const afterHook = authInstance.options.hooks!.after!;
+      const oauthPlugin = (authInstance.options.plugins ?? []).find(
+        (plugin) => plugin.id === "oauth-provider",
+      ) as unknown as {
+        options?: {
+          customIdTokenClaims?: (info: {
+            user: Record<string, unknown>;
+            scopes: string[];
+          }) => Record<string, unknown>;
+          clientPrivileges?: (ctx: {
+            headers: Headers;
+            action: string;
+            user?: Record<string, unknown>;
+            session?: Record<string, unknown>;
+          }) => boolean;
+          resourcePrivileges?: (ctx: {
+            headers: Headers;
+            action: string;
+            user?: Record<string, unknown>;
+            session?: Record<string, unknown>;
+          }) => boolean;
+          extensions?: Array<{
+            claims?: {
+              idToken?: (info: {
+                user?: { id: string };
+                client: { clientId: string };
+                scopes: string[];
+                sessionId?: string;
+              }) => Promise<Record<string, unknown>>;
+            };
+          }>;
+        };
+      };
+
+      expect(oauthPlugin?.options?.customIdTokenClaims).toBeTypeOf("function");
+      expect(oauthPlugin?.options?.clientPrivileges).toBeTypeOf("function");
+      expect(oauthPlugin?.options?.resourcePrivileges).toBeTypeOf("function");
+
+      // 1. Custom ID token claims + extension claims work together
+      const invite = await createInvite(
+        {
+          email: "dian@team.id",
+          name: "Dian Kusuma",
+          userType: "internal",
+          presetAppRoles: [{ appId: "app-a", role: "admin" }],
+        },
+        { userId: "admin-1", systemRole: "super_admin" },
+        { ipAddress: "203.0.113.10", userAgent: "admin-browser" },
+        {
+          db: sharedDbRef.current as never,
+          writeAuditLog,
+          hashPassword: async (pw) => `hashed:${pw.length}`,
+        },
+      );
+      const dian = await acceptInvite(
+        invite.rawToken,
+        { name: "Dian Kusuma", password: "Str0ng!Password#2026" },
+        { ipAddress: "203.0.113.30", userAgent: "dian-browser" },
+        {
+          db: sharedDbRef.current as never,
+          writeAuditLog,
+          hashPassword: async (pw) => `hashed:${pw.length}`,
+        },
+      );
+
+      const idClaims = oauthPlugin.options!.customIdTokenClaims!({
+        user: {
+          id: dian.userId,
+          email: "dian@team.id",
+          emailVerified: true,
+          name: "Dian Kusuma",
+        },
+        scopes: ["openid", "email", "profile"],
+      });
+      const extClaims = await oauthPlugin.options!.extensions![0]!.claims!.idToken!({
+        user: { id: dian.userId },
+        client: { clientId: "client-app-a" },
+        scopes: ["openid", "email", "profile"],
+      });
+      expect({ ...idClaims, ...extClaims }).toEqual({
+        email: "dian@team.id",
+        email_verified: true,
+        name: "Dian Kusuma",
+        sso_user_type: "internal",
+        app_role: "admin",
+        groups: [],
+      });
+
+      // 2. clientPrivileges and resourcePrivileges enforce active internal super_admin + MFA
+      const saHeaders = new Headers();
+      expect(
+        oauthPlugin.options!.clientPrivileges!({
+          headers: saHeaders,
+          action: "create",
+          user: {
+            status: "active",
+            userType: "internal",
+            systemRole: "super_admin",
+            twoFactorEnabled: true,
+          },
+          session: { mfaVerifiedAt: new Date() },
+        }),
+      ).toBe(true);
+      expect(
+        oauthPlugin.options!.clientPrivileges!({
+          headers: saHeaders,
+          action: "create",
+          user: {
+            status: "active",
+            userType: "external",
+            systemRole: "super_admin",
+            twoFactorEnabled: true,
+          },
+          session: { mfaVerifiedAt: new Date() },
+        }),
+      ).toBe(false);
+      expect(
+        oauthPlugin.options!.resourcePrivileges!({
+          headers: saHeaders,
+          action: "create",
+          user: {
+            status: "active",
+            userType: "internal",
+            systemRole: "super_admin",
+            twoFactorEnabled: true,
+          },
+          session: { mfaVerifiedAt: null },
+        }),
+      ).toBe(false);
+
+      // 3. Raw Better Auth /oauth2/* management endpoints are unconditionally blocked (403)
+      const makeBaseContext = () => ({
+        secret: "test-secret-must-be-at-least-32-characters-long",
+        options: {},
+        oauthConfig: { storeStateStrategy: "database" },
+        responseHeaders: new Headers(),
+        returned: undefined as unknown,
+        newSession: null as null | {
+          user: { id: string; twoFactorEnabled?: boolean };
+          session: { token: string };
+        },
+        authCookies: {
+          sessionToken: {
+            name: "better-auth.session_token",
+            attributes: { path: "/", httpOnly: true },
+          },
+          sessionData: {
+            name: "better-auth.session_data",
+            attributes: { path: "/", httpOnly: true },
+          },
+          accountData: {
+            name: "better-auth.account_data",
+            attributes: { path: "/", httpOnly: true },
+          },
+          dontRememberToken: {
+            name: "better-auth.dont_remember",
+            attributes: { path: "/", httpOnly: true },
+          },
+        },
+        createAuthCookie: (name: string) => ({
+          name: `better-auth.${name}`,
+          attributes: { path: "/", httpOnly: true },
+        }),
+        setNewSession: (val: unknown) => {
+          void val;
+        },
+        internalAdapter: {
+          deleteSession: vi.fn().mockResolvedValue(undefined),
+          createVerificationValue: vi.fn().mockResolvedValue({ id: "v1" }),
+          deleteVerificationByIdentifier: vi.fn().mockResolvedValue(undefined),
+        },
+      });
+
+      for (const blockedPath of [
+        "/oauth2/create-client",
+        "/oauth2/update-client",
+        "/oauth2/delete-client",
+        "/oauth2/client/rotate-secret",
+        "/oauth2/public-client",
+        "/oauth2/get-client",
+      ]) {
+        await expect(
+          beforeHook({
+            path: blockedPath,
+            context: makeBaseContext(),
+            headers: new Headers(),
+          } as never),
+        ).rejects.toMatchObject({ statusCode: 403 });
+      }
+      await expect(
+        beforeHook({
+          path: "/admin/oauth2/create-client",
+          context: makeBaseContext(),
+          headers: new Headers(),
+        } as never),
+      ).resolves.toBeUndefined();
+
+      // 4. /oauth2/authorize only records session_app_grants & oidc.authorize.granted on code= redirect
+      const dianUserRow = activeStore.user.find((u) => u.id === dian.userId)!;
+      dianUserRow.twoFactorEnabled = true;
+      const now = new Date();
+      activeStore.session.push({
+        id: "sess-dian-1",
+        userId: dian.userId,
+        token: "tok-dian-1",
+        createdAt: now,
+        updatedAt: now,
+        expiresAt: new Date(now.getTime() + 3_600_000),
+        mfaVerifiedAt: now,
+      });
+
+      const runAuthorizeCycle = async (outcomeUrl: string | null, statusCode?: number) => {
+        const req = new Request(
+          `${APP_URL}/api/auth/oauth2/authorize?client_id=client-app-a&scope=openid%20email`,
+        );
+        const context = makeBaseContext();
+        const sessionObj = {
+          session: {
+            id: "sess-dian-1",
+            userId: dian.userId,
+            token: "tok-dian-1",
+            createdAt: now,
+            expiresAt: new Date(now.getTime() + 3_600_000),
+            mfaVerifiedAt: now,
+          },
+          user: {
+            id: dian.userId,
+            status: "active",
+            twoFactorEnabled: true,
+          },
+        };
+        const hookCtx = {
+          path: "/oauth2/authorize",
+          request: req,
+          headers: new Headers({ "x-forwarded-for": "203.0.113.40" }),
+          query: { client_id: "client-app-a", scope: "openid email" },
+          context: {
+            ...context,
+            session: sessionObj,
+          },
+        };
+        await beforeHook(hookCtx as never);
+
+        if (outcomeUrl) {
+          hookCtx.context.responseHeaders.set("location", outcomeUrl);
+        } else if (statusCode) {
+          hookCtx.context.returned = new APIError("BAD_REQUEST", {
+            error: "invalid_request",
+          });
+        }
+        await afterHook(hookCtx as never);
+      };
+
+      // Failure cases MUST NOT write grant or granted audit log
+      await runAuthorizeCycle(
+        "https://app-a.oki.test/cb?error=invalid_request&error_description=bad_pkce",
+      );
+      await runAuthorizeCycle(null, 400);
+      expect(activeStore.session_app_grants).toHaveLength(0);
+      expect(
+        activeStore.audit_logs.filter((l) => l.eventType === "oidc.authorize.granted"),
+      ).toHaveLength(0);
+
+      // Successful code= redirect WRITES grant and granted audit log
+      await runAuthorizeCycle("https://app-a.oki.test/cb?code=auth-code-123&state=st1");
+      expect(activeStore.session_app_grants).toHaveLength(1);
+      expect(
+        activeStore.audit_logs.filter((l) => l.eventType === "oidc.authorize.granted"),
+      ).toHaveLength(1);
+
+      // 5. Magic Link & Google hooks.after preserve safe ?next= on mandatory TOTP redirect
+      const makeInterceptCtx = (
+        path: string,
+        overrides: {
+          query?: Record<string, unknown>;
+          location?: string;
+        },
+      ) => {
+        const responseHeaders = new Headers();
+        if (overrides.location) {
+          responseHeaders.set("location", overrides.location);
+        }
+        const ctx = makeBaseContext();
+        ctx.responseHeaders = responseHeaders;
+        ctx.newSession = {
+          user: { id: dian.userId, twoFactorEnabled: true },
+          session: { token: "prov-tok" },
+        };
+        return {
+          path,
+          request: new Request(`${APP_URL}/api/auth${path}`, { method: "GET" }),
+          query: overrides.query ?? {},
+          headers: new Headers(),
+          context: ctx,
+          setCookie: vi.fn(),
+          getCookie: vi.fn(() => undefined),
+          setSignedCookie: vi.fn().mockResolvedValue(undefined),
+          json: vi.fn((x: unknown) => x),
+        };
+      };
+
+      const magicIntercept = makeInterceptCtx("/magic-link/verify", {
+        query: {
+          callbackURL: "/api/auth/oauth2/authorize?client_id=client-app-a&state=ml1",
+        },
+      });
+      const magicResult = (await afterHook(magicIntercept as never)) as {
+        statusCode?: number;
+        headers?: Headers;
+      };
+      expect(magicResult.statusCode).toBe(302);
+      expect(magicResult.headers?.get("location")).toBe(
+        "/login/verify-2fa?next=%2Fapi%2Fauth%2Foauth2%2Fauthorize%3Fclient_id%3Dclient-app-a%26state%3Dml1",
+      );
+
+      const googleIntercept = makeInterceptCtx("/callback/google", {
+        location: `${APP_URL}/api/auth/oauth2/authorize?client_id=client-app-a&state=g1`,
+      });
+      const googleResult = (await afterHook(googleIntercept as never)) as {
+        statusCode?: number;
+        headers?: Headers;
+      };
+      expect(googleResult.statusCode).toBe(302);
+      expect(googleResult.headers?.get("location")).toBe(
+        "/login/verify-2fa?next=%2Fapi%2Fauth%2Foauth2%2Fauthorize%3Fclient_id%3Dclient-app-a%26state%3Dg1",
+      );
+
+      // 6. Core auth, MFA, and token audit events emit without leaking secrets/tokens
+      const secretPw = "SuperSecretPassword!99";
+      const secretTotp = "918273";
+      const rawIdToken = `eyJhbGciOiJFZERTQSJ9.${Buffer.from(
+        JSON.stringify({ sub: dian.userId }),
+      ).toString("base64url")}.sig_secret_id_tok`;
+      const rawAccessToken = "opaque-access-token-must-never-leak";
+      const rawClientSecret = "client-secret-must-never-leak";
+
+      // auth.login.failed
+      await afterHook({
+        path: "/sign-in/email",
+        request: new Request(`${APP_URL}/api/auth/sign-in/email`, { method: "POST" }),
+        headers: new Headers({ "x-forwarded-for": "203.0.113.40" }),
+        body: { email: "dian@team.id", password: secretPw },
+        context: {
+          ...makeBaseContext(),
+          returned: new APIError("UNAUTHORIZED", { code: "INVALID_EMAIL_OR_PASSWORD" }),
+        },
+      } as never);
+
+      // auth.mfa.failed
+      await afterHook({
+        path: "/two-factor/verify-totp",
+        request: new Request(`${APP_URL}/api/auth/two-factor/verify-totp`, { method: "POST" }),
+        headers: new Headers({ "x-forwarded-for": "203.0.113.40" }),
+        body: { code: secretTotp },
+        context: {
+          ...makeBaseContext(),
+          returned: new APIError("UNAUTHORIZED", { code: "INVALID_CODE" }),
+        },
+      } as never);
+
+      // auth.mfa.enrolled + auth.mfa.verified (enrollment transition)
+      const enrollReq = new Request(`${APP_URL}/api/auth/two-factor/verify-totp`, {
+        method: "POST",
+      });
+      const enrollCtx = {
+        path: "/two-factor/verify-totp",
+        request: enrollReq,
+        headers: new Headers({ "x-forwarded-for": "203.0.113.40" }),
+        body: { code: secretTotp },
+        context: {
+          ...makeBaseContext(),
+          session: {
+            session: { id: "sess-dian-1", userId: dian.userId, token: "tok-dian-1" },
+            user: { id: dian.userId, twoFactorEnabled: false },
+          },
+        },
+      };
+      await beforeHook(enrollCtx as never);
+      enrollCtx.context.returned = { token: "tok-dian-1", user: { id: dian.userId } };
+      await afterHook(enrollCtx as never);
+
+      // auth.mfa.verified + auth.login.success (TOTP login verification)
+      const totpLoginCtx = makeBaseContext();
+      totpLoginCtx.returned = { token: "tok-dian-1", user: { id: dian.userId } };
+      await afterHook({
+        path: "/two-factor/verify-totp",
+        request: new Request(`${APP_URL}/api/auth/two-factor/verify-totp`, { method: "POST" }),
+        headers: new Headers({ "x-forwarded-for": "203.0.113.40" }),
+        body: { code: secretTotp },
+        context: totpLoginCtx,
+      } as never);
+
+      // oidc.token.issued
+      const tokenCtx = makeBaseContext();
+      tokenCtx.returned = {
+        access_token: rawAccessToken,
+        id_token: rawIdToken,
+        scope: "openid email profile",
+      };
+      await afterHook({
+        path: "/oauth2/token",
+        request: new Request(`${APP_URL}/api/auth/oauth2/token`, {
+          method: "POST",
+          headers: {
+            authorization: `Basic ${Buffer.from(`client-app-a:${rawClientSecret}`).toString("base64")}`,
+          },
+        }),
+        headers: new Headers({
+          authorization: `Basic ${Buffer.from(`client-app-a:${rawClientSecret}`).toString("base64")}`,
+          "x-forwarded-for": "203.0.113.50",
+        }),
+        body: { grant_type: "authorization_code" },
+        context: tokenCtx,
+      } as never);
+
+      const emitted = activeStore.audit_logs.map((row) => row.eventType);
+      expect(emitted).toContain("auth.login.failed");
+      expect(emitted).toContain("auth.mfa.failed");
+      expect(emitted).toContain("auth.mfa.enrolled");
+      expect(emitted).toContain("auth.mfa.verified");
+      expect(emitted).toContain("auth.login.success");
+      expect(emitted).toContain("oidc.token.issued");
+
+      const tokenLog = activeStore.audit_logs.find(
+        (row) => row.eventType === "oidc.token.issued",
+      )!;
+      expect(tokenLog.appId).toBe("app-a");
+      expect(tokenLog.targetUserId).toBe(dian.userId);
+
+      const serializedLogs = JSON.stringify(activeStore.audit_logs);
+      expect(serializedLogs).not.toContain(secretPw);
+      expect(serializedLogs).not.toContain(secretTotp);
+      expect(serializedLogs).not.toContain(rawIdToken);
+      expect(serializedLogs).not.toContain(rawAccessToken);
+      expect(serializedLogs).not.toContain(rawClientSecret);
+    } finally {
+      globalThis.__ssoOkiAuth = previousAuth;
+    }
   });
 });

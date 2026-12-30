@@ -38,7 +38,7 @@ export async function POST(request: NextRequest) {
 
   try {
     const allowed = await checkAccountRateLimit(
-      `backup_codes:${verified.user.id}:${reqMeta.ipAddress ?? "unknown"}`,
+      `backup_codes:${verified.user.id}`,
       RATE_LIMIT_MAX_ATTEMPTS,
       RATE_LIMIT_WINDOW_MS,
     );

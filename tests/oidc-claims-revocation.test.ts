@@ -8,6 +8,11 @@ import {
 } from "@/db/schema";
 import { OidcAccessDeniedError, buildOidcUserClaims } from "@/lib/auth";
 import {
+  buildCustomIdTokenClaims,
+  hasSuperAdminMfaPrivilege,
+  isBlockedOAuthManagementPath,
+} from "@/lib/auth/oauth-return";
+import {
   BACKCHANNEL_LOGOUT_EVENT_URI,
   revokeUserAppAccess,
   revokeUserCompletely,
@@ -188,6 +193,7 @@ describe("revokeUserAppAccess", () => {
     const [calledUrl, calledInit] = fetchImpl.mock.calls[0]!;
     expect(calledUrl).toBe("https://app-a.example.com/logout");
     expect((calledInit as RequestInit).method).toBe("POST");
+    expect((calledInit as RequestInit).redirect).toBe("error");
     expect((calledInit as RequestInit).signal).toBeInstanceOf(AbortSignal);
     expect(writeAuditLog).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -467,6 +473,7 @@ describe("revokeUserCompletely (post-TTL & Review Focus #1)", () => {
     const fetchImpl = vi.fn(
       async (url: string | URL | Request, init?: RequestInit) => {
         eventsOrder.push(`fetch:${String(url)}`);
+        expect(init?.redirect).toBe("error");
         expect(init?.signal).toBeInstanceOf(AbortSignal);
 
         if (String(url).includes("timeout.example.com")) {
@@ -534,5 +541,129 @@ describe("revokeUserCompletely (post-TTL & Review Focus #1)", () => {
         outcome: "success",
       }),
     );
+  });
+});
+
+describe("customIdTokenClaims and OAuth management guards", () => {
+  it("emits email, email_verified, and name strictly according to requested scopes", () => {
+    const tokenUser = {
+      email: "oki@team.id",
+      emailVerified: true,
+      name: "Oki Winarto",
+    };
+
+    expect(
+      buildCustomIdTokenClaims({
+        user: tokenUser,
+        scopes: ["openid", "email", "profile"],
+      }),
+    ).toEqual({
+      email: "oki@team.id",
+      email_verified: true,
+      name: "Oki Winarto",
+    });
+
+    expect(
+      buildCustomIdTokenClaims({
+        user: { ...tokenUser, emailVerified: false },
+        scopes: ["openid", "email"],
+      }),
+    ).toEqual({
+      email: "oki@team.id",
+      email_verified: false,
+    });
+
+    expect(
+      buildCustomIdTokenClaims({
+        user: tokenUser,
+        scopes: ["openid", "profile"],
+      }),
+    ).toEqual({
+      name: "Oki Winarto",
+    });
+
+    expect(
+      buildCustomIdTokenClaims({
+        user: tokenUser,
+        scopes: ["openid"],
+      }),
+    ).toEqual({});
+  });
+
+  it("blocks raw Better Auth client/resource/consent endpoints while allowing core OIDC and server-only admin paths", () => {
+    for (const blocked of [
+      "/oauth2/create-client",
+      "/oauth2/update-client",
+      "/oauth2/delete-client",
+      "/oauth2/client/rotate-secret",
+      "/oauth2/client/rotate-keys",
+      "/oauth2/get-client",
+      "/oauth2/get-clients",
+      "/oauth2/public-client",
+      "/oauth2/public-client-prelogin",
+      "/oauth2/register",
+      "/oauth2/consent",
+      "/oauth2/resource/my-api",
+      "/oauth2/client-resource/link",
+    ]) {
+      expect(isBlockedOAuthManagementPath(blocked)).toBe(true);
+    }
+
+    for (const allowed of [
+      "/oauth2/authorize",
+      "/oauth2/token",
+      "/oauth2/userinfo",
+      "/oauth2/introspect",
+      "/oauth2/revoke",
+      "/oauth2/end-session",
+      "/admin/oauth2/create-client",
+      "/admin/oauth2/update-client",
+    ]) {
+      expect(isBlockedOAuthManagementPath(allowed)).toBe(false);
+    }
+  });
+
+  it("hasSuperAdminMfaPrivilege allows only active internal super_admin with verified MFA", () => {
+    const validUser = {
+      status: "active",
+      userType: "internal",
+      systemRole: "super_admin",
+      twoFactorEnabled: true,
+    };
+    const validSession = { mfaVerifiedAt: new Date() };
+
+    expect(
+      hasSuperAdminMfaPrivilege({ user: validUser, session: validSession }),
+    ).toBe(true);
+    expect(
+      hasSuperAdminMfaPrivilege({
+        user: { ...validUser, systemRole: "admin" },
+        session: validSession,
+      }),
+    ).toBe(false);
+    expect(
+      hasSuperAdminMfaPrivilege({
+        user: { ...validUser, userType: "external" },
+        session: validSession,
+      }),
+    ).toBe(false);
+    expect(
+      hasSuperAdminMfaPrivilege({
+        user: { ...validUser, status: "suspended" },
+        session: validSession,
+      }),
+    ).toBe(false);
+    expect(
+      hasSuperAdminMfaPrivilege({
+        user: { ...validUser, twoFactorEnabled: false },
+        session: validSession,
+      }),
+    ).toBe(false);
+    expect(
+      hasSuperAdminMfaPrivilege({
+        user: validUser,
+        session: { mfaVerifiedAt: null },
+      }),
+    ).toBe(false);
   });
 });

@@ -176,6 +176,9 @@ export async function sendTransactionalEmail(input: EmailPayload): Promise<void>
     host: env.SMTP_HOST,
     port: env.SMTP_PORT,
     secure: env.SMTP_SECURE,
+    connectionTimeout: 10_000,
+    greetingTimeout: 10_000,
+    socketTimeout: 15_000,
     ...(env.SMTP_USER || env.SMTP_PASS
       ? {
           auth: {

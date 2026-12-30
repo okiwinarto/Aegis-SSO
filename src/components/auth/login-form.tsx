@@ -14,9 +14,10 @@ import {
   Mail,
 } from "lucide-react";
 import { authClient } from "@/lib/auth/client";
+import { PENDING_NEXT_STORAGE_KEY } from "@/lib/auth/redirects";
 import { TotpCodeInput } from "./totp-code-input";
 
-export const PENDING_NEXT_STORAGE_KEY = "sso_login_next";
+export { PENDING_NEXT_STORAGE_KEY };
 
 type LoginTab = "password" | "passwordless" | "passkey";
 type PasswordlessMode = "magic-link" | "email-otp";

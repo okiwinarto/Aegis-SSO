@@ -3,8 +3,8 @@ import { redirect } from "next/navigation";
 import { AuthSplitShell } from "@/components/auth/auth-split-shell";
 import { LoginForm } from "@/components/auth/login-form";
 import { getVerifiedSession } from "@/lib/auth/mfa-gate";
+import { resolveLoginNextPath } from "@/lib/auth/oauth-return";
 import { firstSearchParam, getPublicAuthConfig } from "@/lib/auth/public-config";
-import { sanitizeRedirectPath } from "@/lib/auth/redirects";
 
 export const dynamic = "force-dynamic";
 
@@ -39,7 +39,7 @@ export default async function LoginPage({
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
   const params = await searchParams;
-  const safeNext = sanitizeRedirectPath(firstSearchParam(params.next), "/portal");
+  const safeNext = await resolveLoginNextPath(params);
   const initialError = mapLoginError(firstSearchParam(params.error));
   const activated = firstSearchParam(params.activated) === "1";
 

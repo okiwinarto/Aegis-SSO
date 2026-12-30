@@ -17,7 +17,7 @@ Designed to run identically on **VPS Docker** (`NEXT_OUTPUT_STANDALONE=true`, no
   - `/.well-known/oauth-authorization-server`
 - **App Launcher Portal**: Single portal directory (`/portal`) and SSO handoff route (`/launch/[slug]`) showing only apps assigned to the signed-in user (direct or via groups), respecting audience isolation and maintenance state.
 - **Mandatory TOTP 2FA & Account Security**: All activated accounts must enroll TOTP (`/setup-mfa`) before entering `/portal` or completing OAuth2 authorization. Supports 10 single-use backup codes, optional WebAuthn Passkeys (`@better-auth/passkey` with user verification), password/email magic-link/OTP flows, optional invite-only Google backup login, and `/settings/security` for active session management and 2FA rotation.
-- **Internal vs External Isolation & RBAC**: Every user is typed as `internal` or `external`. Apps declare audience (`internal_only` or `internal_and_external`), available `app_role` values, and a default role. Access and effective roles resolve from direct user assignments and group memberships.
+- **Internal vs External Isolation & RBAC**: Every user is typed as `internal` or `external`. Apps declare audience (`internal_only` or `external_allowed`), available `app_role` values, and a default role. Access and effective roles resolve from direct user assignments and group memberships.
 - **Admin Console (`/admin`)**:
   - Users & atomic single-use email invites (`/admin/users`, `/admin/users/[id]`) with super_admin advisory-lock protection, suspension, and admin-assisted 2FA reset.
   - Groups (`/admin/groups`) with member management and instant revocation impact.
@@ -251,7 +251,7 @@ Verify the live deployment at `https://sso.yourdomain.com/api/health`. Confirm w
 
 ## Connecting Client Apps
 
-1. Create an application under **Admin → Apps** (`/admin/apps`), configure audience (`internal_only` vs `internal_and_external`), available roles, redirect URIs, post-logout URIs, and optional back-channel logout URI.
+1. Create an application under **Admin → Apps** (`/admin/apps`), configure audience (`internal_only` vs `external_allowed`), available roles, redirect URIs, post-logout URIs, and optional back-channel logout URI.
 2. Save the generated `client_secret` from the one-time modal into the client app's server-side environment (never commit it or expose it to browsers).
 3. Open **Admin → Apps → [App] → Integration Kit** (`/admin/apps/[id]/integration`) to copy ready-made configuration and AI prompts for:
    - **Laravel**

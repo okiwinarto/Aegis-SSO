@@ -221,7 +221,7 @@ export async function POST(request: NextRequest) {
 
   try {
     const allowed = await checkAccountRateLimit(
-      `rotate_2fa_${parsed.data.action}:${verified.user.id}:${reqMeta.ipAddress ?? "unknown"}`,
+      `rotate_2fa_${parsed.data.action}:${verified.user.id}`,
       isStart ? RATE_LIMIT_START_MAX : RATE_LIMIT_CONFIRM_MAX,
       RATE_LIMIT_WINDOW_MS,
     );

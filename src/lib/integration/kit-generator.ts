@@ -221,7 +221,7 @@ class SsoController
         }
         abort_if(! $user, 403, 'Akun lokal belum terhubung.');
 
-        $allowedRoles = ${JSON.stringify(input.availableRoles)};
+        $allowedRoles = [${input.availableRoles.map(phpSingleQuote).join(", ")}];
         $appRole = in_array($claims['app_role'] ?? '', $allowedRoles, true)
             ? $claims['app_role']
             : ${phpSingleQuote(input.defaultRole)};

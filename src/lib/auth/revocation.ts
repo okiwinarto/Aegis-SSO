@@ -467,6 +467,7 @@ async function deliverLogoutToTarget(params: {
         "Content-Type": "application/x-www-form-urlencoded",
       },
       body: new URLSearchParams({ logout_token: logoutToken }).toString(),
+      redirect: "error",
       signal: AbortSignal.timeout(timeoutMs),
     });
 

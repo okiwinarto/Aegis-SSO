@@ -1066,20 +1066,24 @@ describe("Task 8: Apps CRUD, OIDC Client Lifecycle & AI Integration Kit", () => 
       expect(kit.stacks.golang.optionalSecuritySnippet).toContain("logout+jwt");
     });
 
-    it("safely escapes quotes and backslashes in defaultRole across Laravel, Next.js, and Golang snippets", () => {
+    it("safely escapes quotes, backslashes, and dollar signs in availableRoles/defaultRole across Laravel, Next.js, and Golang snippets", () => {
       const trickyRole = `o'admin"\\role`;
+      const dollarRole = `$role_admin`;
       const kit = generateIntegrationKit({
         appName: "Escaped App",
         appSlug: "escaped-app",
         issuerUrl: "https://sso.example.test",
         clientId: "client_esc",
         redirectUris: ["https://esc.example.test/cb"],
-        availableRoles: [trickyRole],
+        availableRoles: [trickyRole, dollarRole],
         defaultRole: trickyRole,
         audience: "internal_only",
       });
 
       expect(kit.stacks.laravel.codeSnippet).toContain(`'o\\'admin"\\\\role'`);
+      expect(kit.stacks.laravel.codeSnippet).toContain(
+        `$allowedRoles = ['o\\'admin"\\\\role', '$role_admin'];`,
+      );
       expect(kit.stacks.nextjs.codeSnippet).toContain(JSON.stringify(trickyRole));
       expect(kit.stacks.golang.codeSnippet).toContain(JSON.stringify(trickyRole));
     });

@@ -51,3 +51,25 @@ export function sanitizeRedirectPath(
 
   return sanitized;
 }
+
+export const PENDING_NEXT_STORAGE_KEY = "sso_login_next";
+
+export function buildTwoFactorRedirectUrl(
+  search: string,
+  storedNext?: string | null,
+): string {
+  let candidate: string | null = null;
+  try {
+    candidate = new URLSearchParams(search).get("next");
+  } catch {
+    candidate = null;
+  }
+  if (!candidate || !candidate.trim()) {
+    candidate = storedNext ?? null;
+  }
+  const safeNext = sanitizeRedirectPath(candidate, "/portal");
+  if (safeNext !== "/portal") {
+    return `/login/verify-2fa?next=${encodeURIComponent(safeNext)}`;
+  }
+  return "/login/verify-2fa";
+}
