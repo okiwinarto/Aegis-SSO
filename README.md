@@ -142,20 +142,20 @@ docker compose run --rm --entrypoint node app ./scripts/migrate.mjs
 
 ### 3. Bootstrap the First Super Admin (Docker)
 
-The production `runner` image intentionally omits `tsx` and `typescript` devDependencies. To run `scripts/seed-admin.ts` once against the live database, build the `builder` stage and execute a one-off container (or run `npm run db:seed-admin` from a trusted workstation with temporary DB access):
+The production `runner` image intentionally omits `tsx` and `typescript` devDependencies, and `.dockerignore` excludes `.env*`. Because `scripts/seed-admin.ts` validates environment configuration via `getEnv()` (`APP_URL`, `DATABASE_URL`, and `BETTER_AUTH_SECRET` are required), pass `--env-file .env` when running a one-off `builder` container while supplying `SEED_ADMIN_*` only at runtime:
 
 ```bash
 docker build --target builder -t sso-oki:builder .
 docker run --rm \
   --network "$(docker compose ps -q postgres | xargs docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}')" \
-  -e DATABASE_URL="postgresql://sso_oki:YOUR_DB_PASSWORD@postgres:5432/sso_oki" \
+  --env-file .env \
   -e SEED_ADMIN_EMAIL="admin@example.com" \
   -e SEED_ADMIN_NAME="Super Admin" \
   -e SEED_ADMIN_PASSWORD="REPLACE_WITH_STRONG_12+_CHAR_PASSWORD" \
   sso-oki:builder npm run db:seed-admin
 ```
 
-Remove the temporary `SEED_ADMIN_*` values after creation (never persist `SEED_ADMIN_PASSWORD` in `.env` in production).
+If your `.env` points `DATABASE_URL` at `localhost` instead of the Compose `postgres` service hostname, override it for the container with `-e DATABASE_URL="postgresql://sso_oki:YOUR_DB_PASSWORD@postgres:5432/sso_oki"`. Never persist `SEED_ADMIN_PASSWORD` in `.env` in production.
 
 ### 4. Reverse Proxy TLS & Mandatory `X-Forwarded-For` Warning
 
