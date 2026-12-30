@@ -1,0 +1,290 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  getVerifiedSession,
+  sanitizeRelativeNextPath,
+  shouldInterceptForMandatoryTotp,
+  stripSessionCookiesFromHeaders,
+  validateInviteOnlyUserAccess,
+} from "@/lib/auth/mfa-gate";
+
+describe("shouldInterceptForMandatoryTotp", () => {
+  it("intercepts magic-link, email-otp, and google callback when twoFactorEnabled is true", () => {
+    expect(
+      shouldInterceptForMandatoryTotp("/magic-link/verify", {
+        twoFactorEnabled: true,
+      }),
+    ).toBe(true);
+    expect(
+      shouldInterceptForMandatoryTotp("/email-otp/verify", {
+        twoFactorEnabled: true,
+      }),
+    ).toBe(true);
+    expect(
+      shouldInterceptForMandatoryTotp("/sign-in/email-otp", {
+        twoFactorEnabled: true,
+      }),
+    ).toBe(true);
+    expect(
+      shouldInterceptForMandatoryTotp("/email-otp/verify-email", {
+        twoFactorEnabled: true,
+      }),
+    ).toBe(true);
+    expect(
+      shouldInterceptForMandatoryTotp("/callback/google", {
+        twoFactorEnabled: true,
+      }),
+    ).toBe(true);
+  });
+
+  it("does NOT intercept passkey authentication, native password sign-in, or TOTP verify", () => {
+    expect(
+      shouldInterceptForMandatoryTotp("/passkey/verify-authentication", {
+        twoFactorEnabled: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldInterceptForMandatoryTotp("/sign-in/email", {
+        twoFactorEnabled: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldInterceptForMandatoryTotp("/two-factor/verify-totp", {
+        twoFactorEnabled: true,
+      }),
+    ).toBe(false);
+  });
+
+  it("does NOT intercept any path when twoFactorEnabled is false", () => {
+    for (const path of [
+      "/magic-link/verify",
+      "/email-otp/verify",
+      "/sign-in/email-otp",
+      "/callback/google",
+      "/passkey/verify-authentication",
+    ]) {
+      expect(
+        shouldInterceptForMandatoryTotp(path, { twoFactorEnabled: false }),
+      ).toBe(false);
+    }
+  });
+});
+
+describe("getVerifiedSession", () => {
+  const baseUser = {
+    id: "user-1",
+    email: "alice@example.com",
+    name: "Alice",
+    userType: "internal" as const,
+    systemRole: "user" as const,
+    status: "active" as const,
+    twoFactorEnabled: true,
+  };
+
+  const baseSession = {
+    id: "sess-1",
+    userId: "user-1",
+    token: "tok-1",
+    createdAt: new Date("2026-12-30T00:00:00Z"),
+    expiresAt: new Date("2026-12-31T00:00:00Z"),
+    mfaVerifiedAt: new Date("2026-12-30T00:05:00Z"),
+    authMethod: "totp",
+  };
+
+  const now = () => new Date("2026-12-30T01:00:00Z");
+
+  it("returns unauthenticated when no session exists", async () => {
+    const res = await getVerifiedSession(new Headers(), {
+      getSession: async () => null,
+      now,
+    });
+    expect(res).toEqual({ state: "unauthenticated" });
+  });
+
+  it("returns unauthenticated when session exceeded absolute max age", async () => {
+    const oldSession = {
+      ...baseSession,
+      createdAt: new Date("2026-12-20T00:00:00Z"),
+    };
+    const res = await getVerifiedSession(new Headers(), {
+      getSession: async () => ({ session: oldSession, user: baseUser }),
+      now,
+      maxAgeSeconds: 604800,
+    });
+    expect(res).toEqual({ state: "unauthenticated" });
+  });
+
+  it("returns suspended for suspended or invited users", async () => {
+    for (const status of ["suspended", "invited"] as const) {
+      const user = { ...baseUser, status };
+      const res = await getVerifiedSession(new Headers(), {
+        getSession: async () => ({ session: baseSession, user }),
+        now,
+      });
+      expect(res).toEqual({ state: "suspended", session: baseSession, user });
+    }
+  });
+
+  it("returns needs_mfa_setup when twoFactorEnabled is false or null", async () => {
+    for (const twoFactorEnabled of [false, null]) {
+      const user = { ...baseUser, twoFactorEnabled };
+      const res = await getVerifiedSession(new Headers(), {
+        getSession: async () => ({ session: baseSession, user }),
+        now,
+      });
+      expect(res).toEqual({
+        state: "needs_mfa_setup",
+        session: baseSession,
+        user,
+      });
+    }
+  });
+
+  it("returns needs_mfa_verify when twoFactorEnabled is true but mfaVerifiedAt is missing", async () => {
+    const session = { ...baseSession, mfaVerifiedAt: null, authMethod: null };
+    const res = await getVerifiedSession(new Headers(), {
+      getSession: async () => ({ session, user: baseUser }),
+      now,
+    });
+    expect(res).toEqual({
+      state: "needs_mfa_verify",
+      session,
+      user: baseUser,
+    });
+  });
+
+  it("returns authenticated when active, twoFactorEnabled is true, and mfaVerifiedAt is set", async () => {
+    const res = await getVerifiedSession(new Headers(), {
+      getSession: async () => ({ session: baseSession, user: baseUser }),
+      now,
+    });
+    expect(res).toEqual({
+      state: "authenticated",
+      session: baseSession,
+      user: baseUser,
+    });
+  });
+});
+
+describe("validateInviteOnlyUserAccess (Review Focus #2)", () => {
+  const activeUser = {
+    id: "user-active",
+    email: "alice.smith@example.com",
+    name: "Alice Smith",
+    status: "active" as const,
+    userType: "internal" as const,
+    systemRole: "user" as const,
+    emailVerified: true,
+    twoFactorEnabled: true,
+  };
+
+  it("normalizes mixed-case and whitespace emails and allows matching active user", async () => {
+    const findUserByNormalizedEmail = vi.fn().mockResolvedValue(activeUser);
+
+    const res = await validateInviteOnlyUserAccess(
+      "  Alice.Smith@Example.COM \t",
+      { findUserByNormalizedEmail },
+    );
+
+    expect(findUserByNormalizedEmail).toHaveBeenCalledWith(
+      "alice.smith@example.com",
+    );
+    expect(res).toEqual({ allowed: true, user: activeUser });
+  });
+
+  it("rejects uninvited emails after normalization", async () => {
+    const findUserByNormalizedEmail = vi.fn().mockResolvedValue(null);
+
+    const res = await validateInviteOnlyUserAccess(" Stranger@Example.COM ", {
+      findUserByNormalizedEmail,
+    });
+
+    expect(findUserByNormalizedEmail).toHaveBeenCalledWith(
+      "stranger@example.com",
+    );
+    expect(res).toEqual({ allowed: false, reason: "not_invited" });
+  });
+
+  it("rejects suspended users even with mixed-case/whitespace email", async () => {
+    const findUserByNormalizedEmail = vi.fn().mockResolvedValue({
+      ...activeUser,
+      status: "suspended" as const,
+    });
+
+    const res = await validateInviteOnlyUserAccess("  ALICE.SMITH@example.com", {
+      findUserByNormalizedEmail,
+    });
+
+    expect(findUserByNormalizedEmail).toHaveBeenCalledWith(
+      "alice.smith@example.com",
+    );
+    expect(res).toEqual({ allowed: false, reason: "suspended" });
+  });
+
+  it("rejects invited-but-not-accepted users", async () => {
+    const findUserByNormalizedEmail = vi.fn().mockResolvedValue({
+      ...activeUser,
+      status: "invited" as const,
+    });
+
+    const res = await validateInviteOnlyUserAccess("alice.smith@example.com", {
+      findUserByNormalizedEmail,
+    });
+
+    expect(res).toEqual({ allowed: false, reason: "invite_not_accepted" });
+  });
+
+  it("rejects invalid or empty email without querying DB", async () => {
+    const findUserByNormalizedEmail = vi.fn();
+
+    expect(
+      await validateInviteOnlyUserAccess("   not-an-email  ", {
+        findUserByNormalizedEmail,
+      }),
+    ).toEqual({ allowed: false, reason: "invalid_email" });
+    expect(findUserByNormalizedEmail).not.toHaveBeenCalled();
+  });
+});
+
+describe("cookie and redirect helpers", () => {
+  it("strips provisional session cookies while preserving unrelated cookies", () => {
+    const headers = new Headers();
+    headers.append(
+      "set-cookie",
+      "better-auth.session_token=secret.sig; Path=/; HttpOnly",
+    );
+    headers.append(
+      "set-cookie",
+      "better-auth.session_data=cached; Path=/; HttpOnly",
+    );
+    headers.append(
+      "set-cookie",
+      "__Secure-better-auth.session_token=sec.sig; Path=/; HttpOnly; Secure",
+    );
+    headers.append(
+      "set-cookie",
+      "better-auth.two_factor=2fa-abc.sig; Path=/; HttpOnly",
+    );
+
+    stripSessionCookiesFromHeaders(headers, [
+      "better-auth.session_token",
+      "better-auth.session_data",
+      "__Secure-better-auth.session_token",
+    ]);
+
+    const remaining = headers.getSetCookie();
+    expect(remaining).toEqual([
+      "better-auth.two_factor=2fa-abc.sig; Path=/; HttpOnly",
+    ]);
+  });
+
+  it("allows safe relative next paths and blocks open redirects", () => {
+    expect(
+      sanitizeRelativeNextPath("/api/auth/oauth2/authorize?client_id=abc"),
+    ).toBe("/api/auth/oauth2/authorize?client_id=abc");
+    expect(sanitizeRelativeNextPath("//evil.example/phish")).toBe("/");
+    expect(sanitizeRelativeNextPath("https://evil.example/phish")).toBe("/");
+    expect(sanitizeRelativeNextPath("/\\evil.example")).toBe("/");
+    expect(sanitizeRelativeNextPath("javascript:alert(1)")).toBe("/");
+    expect(sanitizeRelativeNextPath(undefined)).toBe("/");
+  });
+});
