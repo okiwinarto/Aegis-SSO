@@ -15,12 +15,10 @@ import {
 } from "lucide-react";
 import { authClient } from "@/lib/auth/client";
 import { PENDING_NEXT_STORAGE_KEY } from "@/lib/auth/redirects";
-import { TotpCodeInput } from "./totp-code-input";
 
 export { PENDING_NEXT_STORAGE_KEY };
 
-type LoginTab = "password" | "passwordless" | "passkey";
-type PasswordlessMode = "magic-link" | "email-otp";
+type LoginTab = "password" | "magic-link" | "passkey";
 
 interface LoginFormProps {
   nextPath: string;
@@ -31,7 +29,7 @@ interface LoginFormProps {
 
 const TABS: Array<{ id: LoginTab; label: string }> = [
   { id: "password", label: "Password" },
-  { id: "passwordless", label: "Magic Link / OTP" },
+  { id: "magic-link", label: "Magic Link" },
   { id: "passkey", label: "Passkey" },
 ];
 
@@ -57,10 +55,6 @@ export function LoginForm({
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
 
-  const [passwordlessMode, setPasswordlessMode] =
-    useState<PasswordlessMode>("magic-link");
-  const [otpSent, setOtpSent] = useState(false);
-  const [otpCode, setOtpCode] = useState("");
   const [magicLinkSent, setMagicLinkSent] = useState(false);
 
   const [loading, setLoading] = useState(false);
@@ -139,7 +133,7 @@ export function LoginForm({
     }
   }
 
-  async function handlePasswordlessRequest(event: FormEvent<HTMLFormElement>) {
+  async function handleMagicLinkRequest(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setErrorMessage(null);
     setLoading(true);
@@ -148,81 +142,17 @@ export function LoginForm({
     const normalizedEmail = email.trim().toLowerCase();
 
     try {
-      if (passwordlessMode === "magic-link") {
-        const result = await authClient.signIn.magicLink({
-          email: normalizedEmail,
-          callbackURL: nextPath,
-        });
-        if (result.error && result.error.status === 429) {
-          setErrorMessage("Terlalu banyak permintaan. Tunggu satu menit lalu coba lagi.");
-          return;
-        }
-        setMagicLinkSent(true);
-      } else {
-        const result = await authClient.emailOtp.sendVerificationOtp({
-          email: normalizedEmail,
-          type: "sign-in",
-        });
-        if (result.error && result.error.status === 429) {
-          setErrorMessage("Terlalu banyak permintaan. Tunggu satu menit lalu coba lagi.");
-          return;
-        }
-        setOtpSent(true);
-        setOtpCode("");
+      const result = await authClient.signIn.magicLink({
+        email: normalizedEmail,
+        callbackURL: nextPath,
+      });
+      if (result.error && result.error.status === 429) {
+        setErrorMessage("Terlalu banyak permintaan. Tunggu satu menit lalu coba lagi.");
+        return;
       }
+      setMagicLinkSent(true);
     } catch {
       setErrorMessage("Gagal memproses permintaan. Silakan coba kembali.");
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  async function handleEmailOtpVerify(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (otpCode.length !== 6) {
-      setErrorMessage("Masukkan 6 digit kode OTP dari email Anda.");
-      return;
-    }
-
-    setErrorMessage(null);
-    setLoading(true);
-    savePendingNext(nextPath);
-
-    try {
-      const result = await authClient.signIn.emailOtp({
-        email: email.trim().toLowerCase(),
-        otp: otpCode,
-      });
-
-      if (result.error) {
-        setErrorMessage("Kode OTP tidak valid atau sudah kedaluwarsa.");
-        return;
-      }
-
-      const payload = result.data as
-        | { twoFactorRedirect?: boolean; user?: { twoFactorEnabled?: boolean | null } }
-        | null
-        | undefined;
-
-      if (payload?.twoFactorRedirect) {
-        router.push(`/login/verify-2fa?next=${encodeURIComponent(nextPath)}`);
-        return;
-      }
-
-      if (payload?.user?.twoFactorEnabled !== true) {
-        router.push(`/setup-mfa?next=${encodeURIComponent(nextPath)}`);
-        return;
-      }
-
-      if (nextPath.startsWith("/api/")) {
-        // Full-page navigation required so OIDC /oauth2/authorize 302 redirects are not intercepted by RSC fetch/CORS
-        window.location.assign(nextPath);
-        return;
-      }
-      router.push(nextPath);
-      router.refresh();
-    } catch {
-      setErrorMessage("Gagal memverifikasi kode OTP. Silakan coba lagi.");
     } finally {
       setLoading(false);
     }
@@ -434,48 +364,14 @@ export function LoginForm({
         </form>
       ) : null}
 
-      {activeTab === "passwordless" ? (
+      {activeTab === "magic-link" ? (
         <div
-          id="panel-passwordless"
+          id="panel-magic-link"
           role="tabpanel"
-          aria-labelledby="tab-passwordless"
+          aria-labelledby="tab-magic-link"
           className="space-y-4"
         >
-          <div className="inline-flex w-full rounded-lg border border-[var(--border)] bg-[var(--surface-subtle)] p-0.5 text-xs">
-            <button
-              type="button"
-              onClick={() => {
-                setPasswordlessMode("magic-link");
-                setOtpSent(false);
-                setMagicLinkSent(false);
-                setErrorMessage(null);
-              }}
-              className={`flex-1 rounded-md px-3 py-1.5 font-medium transition-colors cursor-pointer ${
-                passwordlessMode === "magic-link"
-                  ? "bg-[var(--surface)] text-[var(--ink)]"
-                  : "text-[var(--ink-muted)] hover:text-[var(--ink)]"
-              }`}
-            >
-              Magic Link
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setPasswordlessMode("email-otp");
-                setMagicLinkSent(false);
-                setErrorMessage(null);
-              }}
-              className={`flex-1 rounded-md px-3 py-1.5 font-medium transition-colors cursor-pointer ${
-                passwordlessMode === "email-otp"
-                  ? "bg-[var(--surface)] text-[var(--ink)]"
-                  : "text-[var(--ink-muted)] hover:text-[var(--ink)]"
-              }`}
-            >
-              Kode OTP Email
-            </button>
-          </div>
-
-          {passwordlessMode === "magic-link" && magicLinkSent ? (
+          {magicLinkSent ? (
             <div
               role="status"
               className="space-y-3 rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] p-4 text-sm text-[var(--ink)]"
@@ -502,58 +398,17 @@ export function LoginForm({
                 Kirim ulang ke email lain
               </button>
             </div>
-          ) : passwordlessMode === "email-otp" && otpSent ? (
-            <form onSubmit={handleEmailOtpVerify} className="space-y-4">
-              <div
-                role="status"
-                className="rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--ink-muted)]"
-              >
-                Jika email terdaftar dan aktif, kode OTP 6 digit telah dikirim.
-                Setelah OTP valid, Anda tetap diminta verifikasi TOTP.
-              </div>
-              <div className="space-y-2">
-                <label className="block text-sm font-medium text-[var(--ink)]">
-                  Kode OTP Email
-                </label>
-                <TotpCodeInput
-                  value={otpCode}
-                  onChange={setOtpCode}
-                  disabled={loading}
-                  idPrefix="email-otp"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={loading || otpCode.length !== 6}
-                className="sso-btn-primary w-full"
-              >
-                {loading ? (
-                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                ) : null}
-                <span>Verifikasi Kode OTP</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setOtpSent(false);
-                  setOtpCode("");
-                }}
-                className="w-full text-center text-xs font-medium text-[var(--ink-muted)] hover:text-[var(--ink)] cursor-pointer"
-              >
-                Ganti email atau kirim ulang kode
-              </button>
-            </form>
           ) : (
-            <form onSubmit={handlePasswordlessRequest} className="space-y-4">
+            <form onSubmit={handleMagicLinkRequest} className="space-y-4">
               <div className="space-y-1.5">
                 <label
-                  htmlFor="passwordless-email"
+                  htmlFor="magic-link-email"
                   className="block text-sm font-medium text-[var(--ink)]"
                 >
                   Email Terdaftar
                 </label>
                 <input
-                  id="passwordless-email"
+                  id="magic-link-email"
                   name="email"
                   type="email"
                   autoComplete="email"
@@ -565,9 +420,9 @@ export function LoginForm({
                 />
               </div>
               <p className="text-xs leading-relaxed text-[var(--ink-muted)]">
-                {passwordlessMode === "magic-link"
-                  ? "Kami akan mengirim tautan sekali pakai yang berlaku 10 menit. Verifikasi TOTP tetap wajib setelahnya."
-                  : "Kami akan mengirim kode OTP 6 digit ke kotak masuk Anda. Verifikasi TOTP tetap wajib setelahnya."}
+                Kami akan mengirim tautan masuk sekali pakai yang berlaku 10
+                menit. Verifikasi Authenticator App (TOTP) tetap wajib
+                setelahnya.
               </p>
               <button
                 type="submit"
@@ -579,11 +434,7 @@ export function LoginForm({
                 ) : (
                   <Mail className="h-4 w-4" aria-hidden="true" />
                 )}
-                <span>
-                  {passwordlessMode === "magic-link"
-                    ? "Kirim Magic Link"
-                    : "Kirim Kode OTP"}
-                </span>
+                <span>Kirim Magic Link</span>
               </button>
             </form>
           )}

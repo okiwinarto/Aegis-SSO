@@ -6,7 +6,7 @@ Designed to run identically on **VPS Docker** (`NEXT_OUTPUT_STANDALONE=true`, no
 
 ## Version
 
-- Current release: `v1.1.0` (see [CHANGELOG.md](CHANGELOG.md))
+- Current release: `v1.1.1` (see [CHANGELOG.md](CHANGELOG.md))
 
 ## Overview & Architecture
 

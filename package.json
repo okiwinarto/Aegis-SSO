@@ -1,6 +1,6 @@
 {
   "name": "aegis-sso",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "private": true,
   "description": "Aegis — Tameng pelindung identitas tunggal: self-hosted OIDC / OAuth 2.1 Identity Provider, App Launcher Portal, Admin Console, and AI Integration Kit",
   "scripts": {

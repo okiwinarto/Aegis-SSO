@@ -2,6 +2,11 @@
 
 All notable changes to **Aegis** (formerly **SSO Oki**) are documented in this file using [Semantic Versioning](https://semver.org/).
 
+## [1.1.1] - 2026-12-30
+
+### Changed
+- **Simplified `/login` Magic Link tab (`src/components/auth/login-form.tsx`)**: Replaced the redundant `Magic Link` / `Kode OTP Email` sub-toggle with a single direct **Magic Link** tab (keeping mandatory TOTP 2FA verification after clicking the link).
+
 ## [1.1.0] - 2026-12-30
 
 ### Added
