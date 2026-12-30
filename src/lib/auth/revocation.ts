@@ -59,6 +59,79 @@ interface LogoutTarget {
   sessionId?: string;
 }
 
+function buildUniqueLogoutTargets(rows: LogoutTarget[]): LogoutTarget[] {
+  const byAppAndSession = new Map<string, LogoutTarget>();
+  for (const row of rows) {
+    const uri = row.backchannelLogoutUri.trim();
+    if (!uri) {
+      continue;
+    }
+    const key = `${row.appId}\0${row.sessionId ?? ""}`;
+    if (!byAppAndSession.has(key)) {
+      byAppAndSession.set(key, {
+        ...row,
+        backchannelLogoutUri: uri,
+      });
+    }
+  }
+  return Array.from(byAppAndSession.values());
+}
+
+async function dispatchLogoutTargets(params: {
+  targets: LogoutTarget[];
+  database: Database;
+  userId: string;
+  actorUserId: string | null;
+  issuer: string;
+  now: Date;
+  timeoutMs: number;
+  reqMeta?: RequestMeta;
+  fetchImpl: typeof fetch;
+  customSigner?: RevocationDeps["signLogoutToken"];
+  writeAuditLog: typeof defaultWriteAuditLog;
+}): Promise<BackchannelDeliveryResult[]> {
+  if (params.targets.length === 0) {
+    return [];
+  }
+
+  const signLogoutToken = createLogoutTokenSigner(
+    params.database,
+    params.now,
+    params.customSigner,
+  );
+
+  const settled = await Promise.allSettled(
+    params.targets.map((target) =>
+      deliverLogoutToTarget({
+        target,
+        userId: params.userId,
+        actorUserId: params.actorUserId,
+        issuer: params.issuer,
+        now: params.now,
+        timeoutMs: params.timeoutMs,
+        reqMeta: params.reqMeta,
+        fetchImpl: params.fetchImpl,
+        signLogoutToken,
+        writeAuditLog: params.writeAuditLog,
+      }),
+    ),
+  );
+
+  return settled.map((entry, idx) => {
+    if (entry.status === "fulfilled") {
+      return entry.value;
+    }
+    const target = params.targets[idx]!;
+    return {
+      appId: target.appId,
+      oauthClientId: target.oauthClientId,
+      uri: target.backchannelLogoutUri,
+      delivered: false,
+      error: sanitizeErrorMessage(entry.reason),
+    };
+  });
+}
+
 interface ResolvedSigningKey {
   kid: string;
   alg: string;
@@ -312,22 +385,16 @@ export async function revokeUserCompletely(
     )
     .where(eq(sessionAppGrants.userId, input.userId));
 
-  const targetByApp = new Map<string, LogoutTarget>();
-  for (const row of grantRows) {
-    const uri = row.backchannelLogoutUri?.trim();
-    if (!uri) {
-      continue;
-    }
-    if (!targetByApp.has(row.appId)) {
-      targetByApp.set(row.appId, {
+  const targets = buildUniqueLogoutTargets(
+    grantRows
+      .filter((row) => Boolean(row.backchannelLogoutUri?.trim()))
+      .map((row) => ({
         appId: row.appId,
         oauthClientId: row.oauthClientId,
-        backchannelLogoutUri: uri,
+        backchannelLogoutUri: row.backchannelLogoutUri!.trim(),
         sessionId: row.sessionId,
-      });
-    }
-  }
-  const targets = Array.from(targetByApp.values());
+      })),
+  );
 
   // Commit ALL session and OAuth token deletions BEFORE any external HTTP logout dispatch
   const { revokedSessions, revokedTokens } = await database.transaction(
@@ -356,44 +423,21 @@ export async function revokeUserCompletely(
     },
   );
 
-  const signLogoutToken = createLogoutTokenSigner(
+  const logoutDeliveries = await dispatchLogoutTargets({
+    targets,
     database,
+    userId: input.userId,
+    actorUserId: input.actorUserId,
+    issuer,
     now,
-    deps?.signLogoutToken,
-  );
+    timeoutMs,
+    reqMeta: input.reqMeta,
+    fetchImpl,
+    customSigner: deps?.signLogoutToken,
+    writeAuditLog,
+  });
 
-  const settled = await Promise.allSettled(
-    targets.map((target) =>
-      deliverLogoutToTarget({
-        target,
-        userId: input.userId,
-        actorUserId: input.actorUserId,
-        issuer,
-        now,
-        timeoutMs,
-        reqMeta: input.reqMeta,
-        fetchImpl,
-        signLogoutToken,
-        writeAuditLog,
-      }),
-    ),
-  );
-
-  const logoutDeliveries: BackchannelDeliveryResult[] = settled.map(
-    (entry, idx) => {
-      if (entry.status === "fulfilled") {
-        return entry.value;
-      }
-      const target = targets[idx]!;
-      return {
-        appId: target.appId,
-        oauthClientId: target.oauthClientId,
-        uri: target.backchannelLogoutUri,
-        delivered: false,
-        error: sanitizeErrorMessage(entry.reason),
-      };
-    },
-  );
+  const targetAppCount = new Set(targets.map((t) => t.appId)).size;
 
   await writeAuditLog({
     eventType: "user.revoked_all",
@@ -406,7 +450,8 @@ export async function revokeUserCompletely(
       reason: input.reason,
       revokedSessions,
       revokedTokens,
-      targetAppCount: targets.length,
+      targetAppCount,
+      deliveryCount: targets.length,
     },
   });
 
@@ -425,6 +470,7 @@ export async function revokeUserAppAccess(
 ): Promise<{
   revokedTokens: number;
   logoutDelivery: BackchannelDeliveryResult | null;
+  logoutDeliveries: BackchannelDeliveryResult[];
 }> {
   const database = deps?.db ?? defaultDb;
   const writeAuditLog = deps?.writeAuditLog ?? defaultWriteAuditLog;
@@ -444,7 +490,7 @@ export async function revokeUserAppAccess(
     .where(eq(portalApps.id, input.appId))
     .limit(1);
 
-  const [existingGrant] = await database
+  const existingGrants = await database
     .select({ sessionId: sessionAppGrants.sessionId })
     .from(sessionAppGrants)
     .where(
@@ -452,12 +498,11 @@ export async function revokeUserAppAccess(
         eq(sessionAppGrants.userId, input.userId),
         eq(sessionAppGrants.appId, input.appId),
       ),
-    )
-    .limit(1);
+    );
 
   const oauthClientId = appRow?.oauthClientId ?? null;
 
-  // Preserve central SSO session: delete ONLY target client OAuth tokens and app grant
+  // Preserve central SSO session: delete ONLY target client OAuth tokens and app grants
   const revokedTokens = await database.transaction(async (tx) => {
     let tokenCount = 0;
     if (oauthClientId) {
@@ -495,33 +540,42 @@ export async function revokeUserAppAccess(
     return tokenCount;
   });
 
-  let logoutDelivery: BackchannelDeliveryResult | null = null;
   const logoutUri = appRow?.backchannelLogoutUri?.trim();
+  const targets: LogoutTarget[] =
+    oauthClientId && logoutUri
+      ? existingGrants.length > 0
+        ? buildUniqueLogoutTargets(
+            existingGrants.map((grant) => ({
+              appId: input.appId,
+              oauthClientId,
+              backchannelLogoutUri: logoutUri,
+              sessionId: grant.sessionId,
+            })),
+          )
+        : [
+            {
+              appId: input.appId,
+              oauthClientId,
+              backchannelLogoutUri: logoutUri,
+            },
+          ]
+      : [];
 
-  if (oauthClientId && logoutUri) {
-    const signLogoutToken = createLogoutTokenSigner(
-      database,
-      now,
-      deps?.signLogoutToken,
-    );
-    logoutDelivery = await deliverLogoutToTarget({
-      target: {
-        appId: input.appId,
-        oauthClientId,
-        backchannelLogoutUri: logoutUri,
-        sessionId: existingGrant?.sessionId,
-      },
-      userId: input.userId,
-      actorUserId: input.actorUserId,
-      issuer,
-      now,
-      timeoutMs,
-      reqMeta: input.reqMeta,
-      fetchImpl,
-      signLogoutToken,
-      writeAuditLog,
-    });
-  }
+  const logoutDeliveries = await dispatchLogoutTargets({
+    targets,
+    database,
+    userId: input.userId,
+    actorUserId: input.actorUserId,
+    issuer,
+    now,
+    timeoutMs,
+    reqMeta: input.reqMeta,
+    fetchImpl,
+    customSigner: deps?.signLogoutToken,
+    writeAuditLog,
+  });
+
+  const logoutDelivery = logoutDeliveries[0] ?? null;
 
   await writeAuditLog({
     eventType: "user.app_access.revoked",
@@ -535,8 +589,9 @@ export async function revokeUserAppAccess(
       reason: input.reason,
       revokedTokens,
       oauthClientId,
+      deliveryCount: logoutDeliveries.length,
     },
   });
 
-  return { revokedTokens, logoutDelivery };
+  return { revokedTokens, logoutDelivery, logoutDeliveries };
 }

@@ -131,9 +131,13 @@ describe("revokeUserAppAccess", () => {
             },
           ]),
         )
-        // Existing grant lookup for optional sid
+        // Existing grants across two concurrent sessions for app-a (plus one duplicate)
         .mockReturnValueOnce(
-          makeSelectChain([{ sessionId: "sess-1" }]),
+          makeSelectChain([
+            { sessionId: "sess-1" },
+            { sessionId: "sess-2" },
+            { sessionId: "sess-1" },
+          ]),
         ),
       transaction: vi.fn(async (fn: (t: typeof tx) => Promise<unknown>) =>
         fn(tx),
@@ -174,7 +178,13 @@ describe("revokeUserAppAccess", () => {
       delivered: true,
       status: 200,
     });
-    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(result.logoutDeliveries).toHaveLength(2);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(signLogoutToken).toHaveBeenCalledTimes(2);
+    expect(signLogoutToken.mock.calls.map((call) => call[0].sid).sort()).toEqual([
+      "sess-1",
+      "sess-2",
+    ]);
     const [calledUrl, calledInit] = fetchImpl.mock.calls[0]!;
     expect(calledUrl).toBe("https://app-a.example.com/logout");
     expect((calledInit as RequestInit).method).toBe("POST");
@@ -306,8 +316,8 @@ describe("revokeUserCompletely (post-TTL & Review Focus #1)", () => {
     expect(committedIdx).toBeGreaterThan(-1);
     expect(firstFetchIdx).toBeGreaterThan(committedIdx);
 
-    // Deduplicated to 1 delivery for app-1 even with 2 grant rows
-    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    // One signed Logout Token per unique (appId, sessionId) pair (sess-1 and sess-2)
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
     expect(result.revokedSessions).toBe(1);
     expect(result.revokedTokens).toBe(0);
     expect(result.logoutDeliveries).toEqual([
@@ -318,25 +328,42 @@ describe("revokeUserCompletely (post-TTL & Review Focus #1)", () => {
         delivered: true,
         status: 200,
       },
+      {
+        appId: "app-1",
+        oauthClientId: "client-1",
+        uri: "https://app-1.example.com/backchannel-logout",
+        delivered: true,
+        status: 200,
+      },
     ]);
 
-    // Verify JWT matches OIDC Back-Channel Logout 1.0 §2.4
-    expect(capturedTokens).toHaveLength(1);
-    const verified = await jwtVerify(capturedTokens[0]!, publicKey, {
-      issuer: "https://sso.example.com",
-      audience: "client-1",
-    });
-    expect(verified.protectedHeader.typ).toBe("logout+jwt");
-    expect(verified.protectedHeader.kid).toBe("kid-1");
-    expect(verified.payload.iss).toBe("https://sso.example.com");
-    expect(verified.payload.sub).toBe("u-1");
-    expect(verified.payload.aud).toBe("client-1");
-    expect(verified.payload.iat).toBeTypeOf("number");
-    expect(verified.payload.jti).toBeTypeOf("string");
-    expect(verified.payload.events).toEqual({
-      [BACKCHANNEL_LOGOUT_EVENT_URI]: {},
-    });
-    expect(verified.payload).not.toHaveProperty("nonce");
+    // Verify every distinct sid gets its own valid OIDC Back-Channel Logout 1.0 §2.4 JWT
+    expect(capturedTokens).toHaveLength(2);
+    const verifiedPayloads = await Promise.all(
+      capturedTokens.map(async (tok) => {
+        const verified = await jwtVerify(tok, publicKey, {
+          issuer: "https://sso.example.com",
+          audience: "client-1",
+        });
+        expect(verified.protectedHeader.typ).toBe("logout+jwt");
+        expect(verified.protectedHeader.kid).toBe("kid-1");
+        expect(verified.payload.iss).toBe("https://sso.example.com");
+        expect(verified.payload.sub).toBe("u-1");
+        expect(verified.payload.aud).toBe("client-1");
+        expect(verified.payload.iat).toBeTypeOf("number");
+        expect(verified.payload.jti).toBeTypeOf("string");
+        expect(verified.payload.events).toEqual({
+          [BACKCHANNEL_LOGOUT_EVENT_URI]: {},
+        });
+        expect(verified.payload).not.toHaveProperty("nonce");
+        return verified.payload;
+      }),
+    );
+    expect(verifiedPayloads.map((p) => p.sid).sort()).toEqual([
+      "sess-1",
+      "sess-2",
+    ]);
+    expect(new Set(verifiedPayloads.map((p) => p.jti)).size).toBe(2);
   });
 
   it("Review Focus #1: isolates unreachable/slow/500 backchannel_logout_uri endpoints, commits DB first, delivers to healthy apps, and logs failed outcomes", async () => {

@@ -31,7 +31,8 @@ import {
   sendPasswordResetEmail,
 } from "@/lib/mail/mailer";
 import {
-  sanitizeRelativeNextPath,
+  extractAuthorizeParams,
+  isSessionPastMaxAge,
   shouldInterceptForMandatoryTotp,
   stripSessionCookiesFromHeaders,
   validateInviteOnlyUserAccess,
@@ -183,48 +184,6 @@ function readSetCookieValue(
   }
   const token = raw.split(".")[0] ?? "";
   return token.length > 0 ? token : null;
-}
-
-function extractAuthorizeParams(ctx: {
-  query?: Record<string, unknown>;
-  request?: Request;
-}): {
-  clientId: string;
-  scopes: string[];
-  nextPath: string;
-} {
-  let url: URL | null = null;
-  if (ctx.request?.url) {
-    try {
-      url = new URL(ctx.request.url);
-    } catch {
-      url = null;
-    }
-  }
-
-  const rawClientId =
-    (typeof ctx.query?.client_id === "string"
-      ? ctx.query.client_id
-      : undefined) ??
-    url?.searchParams.get("client_id") ??
-    "";
-
-  const rawScope =
-    (typeof ctx.query?.scope === "string" ? ctx.query.scope : undefined) ??
-    url?.searchParams.get("scope") ??
-    "";
-
-  const scopes = rawScope
-    .split(/\s+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-
-  const rawNext = url ? `${url.pathname}${url.search}` : "/api/auth/oauth2/authorize";
-  return {
-    clientId: rawClientId.trim(),
-    scopes,
-    nextPath: sanitizeRelativeNextPath(rawNext),
-  };
 }
 
 function createAuthInstance() {
@@ -489,10 +448,25 @@ function createAuthInstance() {
           };
           const currentSession = current.session as {
             id: string;
+            createdAt?: Date | string | null;
             mfaVerifiedAt?: Date | string | null;
           };
           const { clientId, scopes, nextPath } = extractAuthorizeParams(ctx);
           const reqMeta = getRequestMeta(getHeadersFromCtx(ctx));
+
+          if (
+            isSessionPastMaxAge(
+              currentSession.createdAt,
+              Date.now(),
+              env.SESSION_MAX_AGE_SECONDS,
+            )
+          ) {
+            await db
+              .delete(sessionTable)
+              .where(eq(sessionTable.id, currentSession.id));
+            deleteSessionCookie(ctx, true);
+            throw ctx.redirect(`/login?next=${encodeURIComponent(nextPath)}`);
+          }
 
           if (currentUser.status !== "active") {
             throw ctx.redirect("/access-denied?reason=suspended");
@@ -805,7 +779,7 @@ function createAuthInstance() {
         origin: env.APP_URL,
         authenticatorSelection: {
           residentKey: "preferred",
-          userVerification: "preferred",
+          userVerification: "required",
         },
       }),
       jwt({

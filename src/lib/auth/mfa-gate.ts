@@ -112,7 +112,7 @@ function resolveMaxAgeSeconds(override?: number): number {
   return DEFAULT_SESSION_MAX_AGE_SECONDS;
 }
 
-function isPastAbsoluteMaxAge(
+export function isSessionPastMaxAge(
   createdAt: Date | string | null | undefined,
   nowMs: number,
   maxAgeSeconds: number,
@@ -153,7 +153,7 @@ export async function getVerifiedSession(
 
   const nowMs = (deps?.now ?? (() => new Date()))().getTime();
   const maxAgeSeconds = resolveMaxAgeSeconds(deps?.maxAgeSeconds);
-  if (isPastAbsoluteMaxAge(result.session.createdAt, nowMs, maxAgeSeconds)) {
+  if (isSessionPastMaxAge(result.session.createdAt, nowMs, maxAgeSeconds)) {
     return { state: "unauthenticated" };
   }
 
@@ -285,4 +285,71 @@ export function sanitizeRelativeNextPath(
     return "/";
   }
   return raw;
+}
+
+const AUTHORIZE_ENDPOINT_PATH = "/api/auth/oauth2/authorize";
+
+export function extractAuthorizeParams(ctx: {
+  query?: Record<string, unknown>;
+  request?: Request;
+}): {
+  clientId: string;
+  scopes: string[];
+  nextPath: string;
+} {
+  let url: URL | null = null;
+  if (ctx.request?.url) {
+    try {
+      url = new URL(ctx.request.url);
+    } catch {
+      url = null;
+    }
+  }
+
+  const isDirectAuthorizeRequest = url?.pathname === AUTHORIZE_ENDPOINT_PATH;
+
+  const rawClientId =
+    (typeof ctx.query?.client_id === "string"
+      ? ctx.query.client_id
+      : undefined) ??
+    (isDirectAuthorizeRequest ? url?.searchParams.get("client_id") : null) ??
+    "";
+
+  const rawScope =
+    (typeof ctx.query?.scope === "string" ? ctx.query.scope : undefined) ??
+    (isDirectAuthorizeRequest ? url?.searchParams.get("scope") : null) ??
+    "";
+
+  const scopes = rawScope
+    .split(/\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  let rawNext: string;
+  if (isDirectAuthorizeRequest && url) {
+    rawNext = `${url.pathname}${url.search}`;
+  } else {
+    const params = new URLSearchParams();
+    if (ctx.query) {
+      for (const [key, value] of Object.entries(ctx.query)) {
+        if (typeof value === "string") {
+          params.append(key, value);
+        } else if (Array.isArray(value)) {
+          for (const item of value) {
+            if (typeof item === "string") {
+              params.append(key, item);
+            }
+          }
+        }
+      }
+    }
+    const qs = params.toString();
+    rawNext = qs ? `${AUTHORIZE_ENDPOINT_PATH}?${qs}` : AUTHORIZE_ENDPOINT_PATH;
+  }
+
+  return {
+    clientId: rawClientId.trim(),
+    scopes,
+    nextPath: sanitizeRelativeNextPath(rawNext),
+  };
 }

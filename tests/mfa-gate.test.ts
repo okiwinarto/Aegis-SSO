@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  extractAuthorizeParams,
   getVerifiedSession,
+  isSessionPastMaxAge,
   sanitizeRelativeNextPath,
   shouldInterceptForMandatoryTotp,
   stripSessionCookiesFromHeaders,
@@ -286,5 +288,47 @@ describe("cookie and redirect helpers", () => {
     expect(sanitizeRelativeNextPath("/\\evil.example")).toBe("/");
     expect(sanitizeRelativeNextPath("javascript:alert(1)")).toBe("/");
     expect(sanitizeRelativeNextPath(undefined)).toBe("/");
+  });
+
+  it("checks absolute session max age accurately", () => {
+    const createdAt = new Date("2026-12-20T00:00:00Z");
+    const withinLimit = new Date("2026-12-26T23:59:59Z").getTime();
+    const pastLimit = new Date("2026-12-27T00:00:01Z").getTime();
+    expect(isSessionPastMaxAge(createdAt, withinLimit, 604800)).toBe(false);
+    expect(isSessionPastMaxAge(createdAt, pastLimit, 604800)).toBe(true);
+    expect(isSessionPastMaxAge(null, pastLimit, 604800)).toBe(false);
+  });
+
+  it("reconstructs /api/auth/oauth2/authorize nextPath from ctx.query on resumed flows", () => {
+    const resumed = extractAuthorizeParams({
+      request: new Request(
+        "https://sso.example.com/api/auth/callback/google?code=secret-google-code&state=gstate",
+      ),
+      query: {
+        client_id: "portal-app",
+        redirect_uri: "https://app.example.com/cb",
+        response_type: "code",
+        scope: "openid profile email",
+        state: "app-state",
+      },
+    });
+    expect(resumed.clientId).toBe("portal-app");
+    expect(resumed.scopes).toEqual(["openid", "profile", "email"]);
+    expect(resumed.nextPath).toBe(
+      "/api/auth/oauth2/authorize?client_id=portal-app&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb&response_type=code&scope=openid+profile+email&state=app-state",
+    );
+    expect(resumed.nextPath).not.toContain("callback/google");
+    expect(resumed.nextPath).not.toContain("secret-google-code");
+
+    const direct = extractAuthorizeParams({
+      request: new Request(
+        "https://sso.example.com/api/auth/oauth2/authorize?client_id=direct-app&scope=openid%20email",
+      ),
+    });
+    expect(direct.clientId).toBe("direct-app");
+    expect(direct.scopes).toEqual(["openid", "email"]);
+    expect(direct.nextPath).toBe(
+      "/api/auth/oauth2/authorize?client_id=direct-app&scope=openid%20email",
+    );
   });
 });
