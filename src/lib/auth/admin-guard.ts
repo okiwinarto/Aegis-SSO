@@ -231,3 +231,36 @@ export function handleAdminRouteError(
 export function escapeLikePattern(value: string): string {
   return value.replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_");
 }
+
+export async function runAppRevocations<T>(
+  entries: readonly T[],
+  run: (entry: T) => Promise<unknown>,
+  logContext: string,
+): Promise<{
+  succeeded: T[];
+  failedCount: number;
+}> {
+  if (entries.length === 0) {
+    return { succeeded: [], failedCount: 0 };
+  }
+
+  const settled = await Promise.allSettled(entries.map((entry) => run(entry)));
+  const succeeded: T[] = [];
+  let failedCount = 0;
+
+  for (let i = 0; i < settled.length; i += 1) {
+    const result = settled[i]!;
+    if (result.status === "fulfilled") {
+      succeeded.push(entries[i]!);
+    } else {
+      failedCount += 1;
+      const errorName =
+        result.reason instanceof Error ? result.reason.name : "UnknownError";
+      console.error(`[${logContext}] App access revocation failed`, {
+        errorName,
+      });
+    }
+  }
+
+  return { succeeded, failedCount };
+}

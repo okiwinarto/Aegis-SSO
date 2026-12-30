@@ -20,7 +20,11 @@ import {
 import { isRoleDowngrade } from "@/lib/access/role-change";
 import { noStoreJson, readJsonBody } from "@/lib/account/api-guard";
 import { getRequestMeta, writeAuditLog } from "@/lib/audit";
-import { handleAdminRouteError, requireAdminApi } from "@/lib/auth/admin-guard";
+import {
+  handleAdminRouteError,
+  requireAdminApi,
+  runAppRevocations,
+} from "@/lib/auth/admin-guard";
 import { revokeUserAppAccess } from "@/lib/auth/revocation";
 
 export const dynamic = "force-dynamic";
@@ -283,6 +287,31 @@ export async function POST(request: NextRequest) {
       action: "assign_group_access",
     });
 
+    const memberRows = await db
+      .select({
+        userId: groupMembers.userId,
+        systemRole: user.systemRole,
+      })
+      .from(groupMembers)
+      .innerJoin(user, eq(groupMembers.userId, user.id))
+      .where(eq(groupMembers.groupId, group.id));
+
+    if (actor.user.systemRole === "admin") {
+      const hasPrivilegedMember = memberRows.some(
+        (row) => row.systemRole !== "user" || row.userId === actor.user.id,
+      );
+      if (hasPrivilegedMember) {
+        return noStoreJson(
+          {
+            error:
+              "Grup ini memiliki anggota Admin/Super Admin. Hanya Super Admin yang dapat mengubah akses aplikasi grup ini.",
+            code: "SUPER_ADMIN_REQUIRED",
+          },
+          403,
+        );
+      }
+    }
+
     assertAudienceConstraint({
       groupType: group.groupType,
       appAudience: app.audience,
@@ -333,13 +362,9 @@ export async function POST(request: NextRequest) {
       isRoleDowngrade(app.availableRoles, prevGroupRow!.role, parsed.data.role);
 
     const revokedUsers: string[] = [];
+    let failedRevocationCount = 0;
     if (downgraded) {
-      const members = await db
-        .select({ userId: groupMembers.userId })
-        .from(groupMembers)
-        .where(eq(groupMembers.groupId, group.id));
-
-      const uniqueUserIds = [...new Set(members.map((m) => m.userId))];
+      const uniqueUserIds = [...new Set(memberRows.map((m) => m.userId))];
       if (uniqueUserIds.length > 0) {
         const directOverrides = await db
           .select({ userId: appUserAssignments.userId })
@@ -350,8 +375,9 @@ export async function POST(request: NextRequest) {
           (uid) => !overriddenIds.has(uid),
         );
 
-        await Promise.allSettled(
-          affectedUserIds.map((userId) =>
+        const revocations = await runAppRevocations(
+          affectedUserIds,
+          (userId) =>
             revokeUserAppAccess({
               userId,
               appId: app.id,
@@ -359,9 +385,10 @@ export async function POST(request: NextRequest) {
               reason: "group_role_downgraded",
               reqMeta,
             }),
-          ),
+          "admin-access-group-downgraded",
         );
-        revokedUsers.push(...affectedUserIds);
+        revokedUsers.push(...revocations.succeeded);
+        failedRevocationCount = revocations.failedCount;
       }
     }
 
@@ -379,10 +406,16 @@ export async function POST(request: NextRequest) {
         nextRole: parsed.data.role,
         downgraded,
         revokedUserCount: revokedUsers.length,
+        ...(failedRevocationCount > 0 ? { failedRevocationCount } : {}),
       },
     });
 
-    return noStoreJson({ ok: true, assignment: saved, revokedUsers });
+    return noStoreJson({
+      ok: true,
+      assignment: saved,
+      revokedUsers,
+      ...(failedRevocationCount > 0 ? { failedRevocationCount } : {}),
+    });
   } catch (err) {
     return handleAdminRouteError(err, "admin-access-post");
   }
@@ -506,10 +539,30 @@ export async function DELETE(request: NextRequest) {
       action: "assign_group_access",
     });
 
-    const members = await db
-      .select({ userId: groupMembers.userId })
+    const memberRows = await db
+      .select({
+        userId: groupMembers.userId,
+        systemRole: user.systemRole,
+      })
       .from(groupMembers)
+      .innerJoin(user, eq(groupMembers.userId, user.id))
       .where(eq(groupMembers.groupId, group.id));
+
+    if (actor.user.systemRole === "admin") {
+      const hasPrivilegedMember = memberRows.some(
+        (row) => row.systemRole !== "user" || row.userId === actor.user.id,
+      );
+      if (hasPrivilegedMember) {
+        return noStoreJson(
+          {
+            error:
+              "Grup ini memiliki anggota Admin/Super Admin. Hanya Super Admin yang dapat mencabut akses aplikasi grup ini.",
+            code: "SUPER_ADMIN_REQUIRED",
+          },
+          403,
+        );
+      }
+    }
 
     const deletedRows = await db
       .delete(appGroupAssignments)
@@ -523,11 +576,13 @@ export async function DELETE(request: NextRequest) {
 
     const deleted = deletedRows[0] ?? null;
     const revokedUsers: string[] = [];
+    let failedRevocationCount = 0;
 
-    if (deleted && members.length > 0) {
-      const uniqueUserIds = [...new Set(members.map((m) => m.userId))];
-      await Promise.allSettled(
-        uniqueUserIds.map((userId) =>
+    if (deleted && memberRows.length > 0) {
+      const uniqueUserIds = [...new Set(memberRows.map((m) => m.userId))];
+      const revocations = await runAppRevocations(
+        uniqueUserIds,
+        (userId) =>
           revokeUserAppAccess({
             userId,
             appId: app.id,
@@ -535,9 +590,10 @@ export async function DELETE(request: NextRequest) {
             reason: "group_assignment_removed",
             reqMeta,
           }),
-        ),
+        "admin-access-group-removed",
       );
-      revokedUsers.push(...uniqueUserIds);
+      revokedUsers.push(...revocations.succeeded);
+      failedRevocationCount = revocations.failedCount;
     }
 
     await writeAuditLog({
@@ -552,6 +608,7 @@ export async function DELETE(request: NextRequest) {
         slug: group.slug,
         removed: Boolean(deleted),
         revokedUserCount: revokedUsers.length,
+        ...(failedRevocationCount > 0 ? { failedRevocationCount } : {}),
       },
     });
 
@@ -559,6 +616,7 @@ export async function DELETE(request: NextRequest) {
       ok: true,
       removed: Boolean(deleted),
       revokedUsers,
+      ...(failedRevocationCount > 0 ? { failedRevocationCount } : {}),
     });
   } catch (err) {
     return handleAdminRouteError(err, "admin-access-delete");

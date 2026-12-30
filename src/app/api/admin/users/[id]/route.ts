@@ -1,12 +1,14 @@
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import type { NextRequest } from "next/server";
 import { z } from "zod";
 import { db } from "@/db";
 import {
+  appGroupAssignments,
   appUserAssignments,
   groupMembers,
   groups,
   portalApps,
+  sessionAppGrants,
   SYSTEM_ROLES,
   twoFactor,
   USER_TYPES,
@@ -19,7 +21,11 @@ import {
 import { noStoreJson, readJsonBody } from "@/lib/account/api-guard";
 import { getAdminUserDetail } from "@/lib/admin/queries";
 import { getRequestMeta, writeAuditLog } from "@/lib/audit";
-import { handleAdminRouteError, requireAdminApi } from "@/lib/auth/admin-guard";
+import {
+  handleAdminRouteError,
+  requireAdminApi,
+  runAppRevocations,
+} from "@/lib/auth/admin-guard";
 import {
   revokeUserAppAccess,
   revokeUserCompletely,
@@ -154,6 +160,11 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
               target.systemRole === "super_admin" &&
               target.status === "active"
             ) {
+              if (typeof tx.execute === "function") {
+                await tx.execute(
+                  sql`select pg_advisory_xact_lock(hashtext('sso_oki:super_admin_guard'))`,
+                );
+              }
               const activeSuperAdmins = await tx
                 .select({ id: user.id })
                 .from(user)
@@ -394,6 +405,11 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
           target.status === "active" &&
           nextSystemRole !== "super_admin"
         ) {
+          if (typeof tx.execute === "function") {
+            await tx.execute(
+              sql`select pg_advisory_xact_lock(hashtext('sso_oki:super_admin_guard'))`,
+            );
+          }
           const activeSuperAdmins = await tx
             .select({ id: user.id })
             .from(user)
@@ -409,6 +425,8 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
         }
 
         if (switchingToExternal) {
+          const affectedAppIdSet = new Set<string>();
+
           const internalGroups = await tx
             .select({ id: groups.id })
             .from(groupMembers)
@@ -421,13 +439,19 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
             );
 
           if (internalGroups.length > 0) {
+            const internalGroupIds = internalGroups.map((g) => g.id);
+            const removedGroupApps = await tx
+              .select({ appId: appGroupAssignments.appId })
+              .from(appGroupAssignments)
+              .where(inArray(appGroupAssignments.groupId, internalGroupIds));
+            for (const row of removedGroupApps) {
+              affectedAppIdSet.add(row.appId);
+            }
+
             await tx.delete(groupMembers).where(
               and(
                 eq(groupMembers.userId, target.id),
-                inArray(
-                  groupMembers.groupId,
-                  internalGroups.map((g) => g.id),
-                ),
+                inArray(groupMembers.groupId, internalGroupIds),
               ),
             );
           }
@@ -437,16 +461,46 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
             .from(portalApps)
             .where(eq(portalApps.audience, "internal_only"));
 
-          affectedInternalAppIds = internalApps.map((app) => app.id);
+          const internalOnlyAppIds = internalApps.map((app) => app.id);
 
-          if (affectedInternalAppIds.length > 0) {
+          if (internalOnlyAppIds.length > 0) {
+            const [directInternalRows, grantedInternalRows] = await Promise.all([
+              tx
+                .select({ appId: appUserAssignments.appId })
+                .from(appUserAssignments)
+                .where(
+                  and(
+                    eq(appUserAssignments.userId, target.id),
+                    inArray(appUserAssignments.appId, internalOnlyAppIds),
+                  ),
+                ),
+              tx
+                .select({ appId: sessionAppGrants.appId })
+                .from(sessionAppGrants)
+                .where(
+                  and(
+                    eq(sessionAppGrants.userId, target.id),
+                    inArray(sessionAppGrants.appId, internalOnlyAppIds),
+                  ),
+                ),
+            ]);
+
+            for (const row of directInternalRows) {
+              affectedAppIdSet.add(row.appId);
+            }
+            for (const row of grantedInternalRows) {
+              affectedAppIdSet.add(row.appId);
+            }
+
             await tx.delete(appUserAssignments).where(
               and(
                 eq(appUserAssignments.userId, target.id),
-                inArray(appUserAssignments.appId, affectedInternalAppIds),
+                inArray(appUserAssignments.appId, internalOnlyAppIds),
               ),
             );
           }
+
+          affectedInternalAppIds = Array.from(affectedAppIdSet);
         }
 
         const [row] = await tx
@@ -476,9 +530,14 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
       throw err;
     }
 
+    let revocationResult = {
+      succeeded: [] as string[],
+      failedCount: 0,
+    };
     if (switchingToExternal && affectedInternalAppIds.length > 0) {
-      await Promise.allSettled(
-        affectedInternalAppIds.map((appId) =>
+      revocationResult = await runAppRevocations(
+        affectedInternalAppIds,
+        (appId) =>
           revokeUserAppAccess({
             userId: target.id,
             appId,
@@ -486,7 +545,7 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
             reason: "user_converted_to_external",
             reqMeta,
           }),
-        ),
+        "admin-user-convert-external",
       );
     }
 
@@ -505,7 +564,10 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
         prevSystemRole: target.systemRole,
         nextSystemRole,
         ...(switchingToExternal
-          ? { revokedInternalAppCount: affectedInternalAppIds.length }
+          ? { revokedInternalAppCount: revocationResult.succeeded.length }
+          : {}),
+        ...(revocationResult.failedCount > 0
+          ? { failedRevocationCount: revocationResult.failedCount }
           : {}),
       },
     });
@@ -515,6 +577,9 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
       user: updated
         ? { ...updated, twoFactorEnabled: updated.twoFactorEnabled === true }
         : null,
+      ...(revocationResult.failedCount > 0
+        ? { failedRevocationCount: revocationResult.failedCount }
+        : {}),
     });
   } catch (err) {
     return handleAdminRouteError(err, "admin-user-detail-patch");

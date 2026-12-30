@@ -402,6 +402,10 @@ export function GroupsConsole({
             const selectedAppObj = compatibleApps.find(
               (a) => a.id === selectedAppDraft?.appId,
             );
+            const hasPrivilegedMember = group.members.some(
+              (m) => m.systemRole !== "user" || m.userId === actorId,
+            );
+            const canManageGroupApps = isSuperAdmin || !hasPrivilegedMember;
             const isEditing = editingGroupId === group.id;
 
             return (
@@ -479,16 +483,18 @@ export function GroupsConsole({
                         <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
                         <span>Edit</span>
                       </button>
-                      <button
-                        type="button"
-                        disabled={busyKey === `delete:${group.id}`}
-                        onClick={() => handleDeleteGroup(group)}
-                        aria-label={`Hapus grup ${group.name}`}
-                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--danger-border)] bg-[var(--danger-soft)] px-2.5 py-1.5 text-xs font-medium text-[var(--danger-ink)] hover:opacity-90 disabled:opacity-50 cursor-pointer"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Hapus</span>
-                      </button>
+                      {canManageGroupApps ? (
+                        <button
+                          type="button"
+                          disabled={busyKey === `delete:${group.id}`}
+                          onClick={() => handleDeleteGroup(group)}
+                          aria-label={`Hapus grup ${group.name}`}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[var(--danger-border)] bg-[var(--danger-soft)] px-2.5 py-1.5 text-xs font-medium text-[var(--danger-ink)] hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Hapus</span>
+                        </button>
+                      ) : null}
                     </div>
                   ) : null}
                 </div>
@@ -595,6 +601,14 @@ export function GroupsConsole({
                       <span>Aplikasi Terhubung ({group.assignedApps.length})</span>
                     </h3>
 
+                    {!canManageGroupApps ? (
+                      <p className="rounded-lg border border-[var(--amber-border)] bg-[var(--amber-soft)] px-3 py-2 text-[11px] leading-snug text-[var(--amber-ink)]">
+                        Grup ini memiliki anggota Admin/Super Admin. Perubahan
+                        akses aplikasi grup hanya dapat dilakukan oleh Super
+                        Admin.
+                      </p>
+                    ) : null}
+
                     {group.assignedApps.length === 0 ? (
                       <p className="text-xs text-[var(--ink-subtle)]">
                         Belum ada aplikasi yang ditetapkan ke grup ini.
@@ -613,39 +627,56 @@ export function GroupsConsole({
                               <AudienceBadge audience={app.audience} />
                             </div>
                             <div className="flex items-center gap-1.5">
-                              <select
-                                disabled={busyKey === `app:${group.id}:${app.appId}`}
-                                value={app.role}
-                                onChange={(e) =>
-                                  handleAssignApp(group, app.appId, e.target.value)
-                                }
-                                aria-label={`Peran grup ${group.name} di ${app.name}`}
-                                className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs text-[var(--ink)]"
-                              >
-                                {app.availableRoles.map((role) => (
-                                  <option key={role} value={role}>
-                                    {role}
-                                  </option>
-                                ))}
-                              </select>
-                              <button
-                                type="button"
-                                disabled={
-                                  busyKey === `rm-app:${group.id}:${app.appId}`
-                                }
-                                onClick={() => handleRemoveApp(group, app.appId)}
-                                aria-label={`Cabut ${app.name} dari grup ${group.name}`}
-                                className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--danger-soft)] hover:text-[var(--danger-ink)] cursor-pointer"
-                              >
-                                <X className="h-3.5 w-3.5" aria-hidden="true" />
-                              </button>
+                              {canManageGroupApps ? (
+                                <>
+                                  <select
+                                    disabled={
+                                      busyKey === `app:${group.id}:${app.appId}`
+                                    }
+                                    value={app.role}
+                                    onChange={(e) =>
+                                      handleAssignApp(
+                                        group,
+                                        app.appId,
+                                        e.target.value,
+                                      )
+                                    }
+                                    aria-label={`Peran grup ${group.name} di ${app.name}`}
+                                    className="rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs text-[var(--ink)]"
+                                  >
+                                    {app.availableRoles.map((role) => (
+                                      <option key={role} value={role}>
+                                        {role}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <button
+                                    type="button"
+                                    disabled={
+                                      busyKey ===
+                                      `rm-app:${group.id}:${app.appId}`
+                                    }
+                                    onClick={() =>
+                                      handleRemoveApp(group, app.appId)
+                                    }
+                                    aria-label={`Cabut ${app.name} dari grup ${group.name}`}
+                                    className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--danger-soft)] hover:text-[var(--danger-ink)] cursor-pointer"
+                                  >
+                                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                                  </button>
+                                </>
+                              ) : (
+                                <span className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-xs font-medium text-[var(--ink-muted)]">
+                                  {app.role}
+                                </span>
+                              )}
                             </div>
                           </li>
                         ))}
                       </ul>
                     )}
 
-                    {compatibleApps.length > 0 ? (
+                    {canManageGroupApps && compatibleApps.length > 0 ? (
                       <div className="flex flex-wrap items-center gap-2 pt-1">
                         <select
                           value={selectedAppDraft?.appId ?? ""}

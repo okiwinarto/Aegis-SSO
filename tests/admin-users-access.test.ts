@@ -9,17 +9,33 @@ const mockCreateInvite = vi.hoisted(() => vi.fn());
 const mockSendInviteEmail = vi.hoisted(() => vi.fn());
 const mockGetEnv = vi.hoisted(() => vi.fn());
 
+const mockHeaders = vi.hoisted(() => vi.fn());
+const mockRedirect = vi.hoisted(() => vi.fn());
+
 const mockDb = vi.hoisted(() => ({
   select: vi.fn(),
   insert: vi.fn(),
   update: vi.fn(),
   delete: vi.fn(),
+  execute: vi.fn(),
   transaction: vi.fn(),
 }));
 
-vi.mock("@/lib/auth/mfa-gate", () => ({
-  getVerifiedSession: mockGetVerifiedSession,
+vi.mock("next/headers", () => ({
+  headers: mockHeaders,
 }));
+
+vi.mock("next/navigation", () => ({
+  redirect: mockRedirect,
+}));
+
+vi.mock("@/lib/auth/mfa-gate", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/auth/mfa-gate")>();
+  return {
+    ...actual,
+    getVerifiedSession: mockGetVerifiedSession,
+  };
+});
 
 vi.mock("@/lib/auth/revocation", () => ({
   revokeUserCompletely: mockRevokeUserCompletely,
@@ -52,14 +68,25 @@ vi.mock("@/db", () => ({
 }));
 
 import { isRoleDowngrade } from "@/lib/access/role-change";
-import { AdminGuardError, requireAdminApi } from "@/lib/auth/admin-guard";
+import {
+  AdminGuardError,
+  requireAdminApi,
+  requireAdminPage,
+} from "@/lib/auth/admin-guard";
 import { PATCH as patchUser } from "@/app/api/admin/users/[id]/route";
-import { PATCH as patchGroup } from "@/app/api/admin/groups/[id]/route";
+import {
+  DELETE as deleteGroup,
+  PATCH as patchGroup,
+} from "@/app/api/admin/groups/[id]/route";
 import {
   DELETE as deleteAccess,
   POST as postAccess,
 } from "@/app/api/admin/access/route";
 import { POST as postInvite } from "@/app/api/admin/invites/route";
+import {
+  DELETE as deleteInviteById,
+  POST as resendInviteById,
+} from "@/app/api/admin/invites/[id]/route";
 
 const APP_URL = "https://sso.example.test";
 
@@ -703,7 +730,8 @@ describe("/api/admin/access", () => {
             groupType: "external",
           },
         ]),
-      );
+      )
+      .mockReturnValueOnce(makeSelectChain([]));
 
     const res = await postAccess(
       makeJsonRequest(`${APP_URL}/api/admin/access`, "POST", {
@@ -992,5 +1020,601 @@ describe("POST /api/admin/invites", () => {
     expect(json.emailSent).toBe(false);
     expect(json.inviteId).toBe("inv-1");
     expect(json.inviteUrl).toBe(`${APP_URL}/accept-invite?token=raw-tok-123`);
+  });
+});
+
+describe("Fix Round 1: group RBAC, advisory lock, revocation inspection, invites/[id], requireAdminPage", () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    mockGetEnv.mockReturnValue({ APP_URL, SSO_BRAND_NAME: "SSO Test" });
+    mockWriteAuditLog.mockResolvedValue(undefined);
+    mockRevokeUserCompletely.mockResolvedValue({
+      revokedSessions: 1,
+      revokedTokens: 1,
+      logoutDeliveries: [],
+    });
+    mockRevokeUserAppAccess.mockResolvedValue({
+      revokedTokens: 1,
+      logoutDelivery: null,
+      logoutDeliveries: [],
+    });
+    mockDb.execute.mockResolvedValue({ rows: [] });
+    mockDb.transaction.mockImplementation(
+      async (cb: (tx: typeof mockDb) => Promise<unknown>) => cb(mockDb),
+    );
+  });
+
+  it("blocks regular admin from POST or DELETE /api/admin/access on groups containing actor or admin/super_admin", async () => {
+    for (const members of [
+      [{ userId: "adm-1", systemRole: "user" }],
+      [{ userId: "adm-2", systemRole: "admin" }],
+      [{ userId: "sa-1", systemRole: "super_admin" }],
+    ]) {
+      mockGetVerifiedSession.mockResolvedValueOnce(
+        makeSessionResult({ userId: "adm-1", systemRole: "admin" }),
+      );
+      mockDb.select
+        .mockReturnValueOnce(
+          makeSelectChain([
+            {
+              id: "app-1",
+              audience: "internal_only",
+              status: "active",
+              availableRoles: ["admin", "member"],
+              defaultRole: "member",
+            },
+          ]),
+        )
+        .mockReturnValueOnce(
+          makeSelectChain([
+            { id: "g-priv", slug: "priv", name: "Priv", groupType: "internal" },
+          ]),
+        )
+        .mockReturnValueOnce(makeSelectChain(members));
+
+      const postRes = await postAccess(
+        makeJsonRequest(`${APP_URL}/api/admin/access`, "POST", {
+          targetType: "group",
+          appId: "app-1",
+          groupId: "g-priv",
+          role: "admin",
+        }),
+      );
+      expect(postRes.status).toBe(403);
+      await expect(postRes.json()).resolves.toMatchObject({
+        code: "SUPER_ADMIN_REQUIRED",
+      });
+      expect(mockDb.insert).not.toHaveBeenCalled();
+
+      mockGetVerifiedSession.mockResolvedValueOnce(
+        makeSessionResult({ userId: "adm-1", systemRole: "admin" }),
+      );
+      mockDb.select
+        .mockReturnValueOnce(
+          makeSelectChain([
+            { id: "app-1", audience: "internal_only", status: "active" },
+          ]),
+        )
+        .mockReturnValueOnce(makeSelectChain([{ id: "g-priv", slug: "priv" }]))
+        .mockReturnValueOnce(makeSelectChain(members));
+
+      const delRes = await deleteAccess(
+        makeJsonRequest(`${APP_URL}/api/admin/access`, "DELETE", {
+          targetType: "group",
+          appId: "app-1",
+          groupId: "g-priv",
+        }),
+      );
+      expect(delRes.status).toBe(403);
+      await expect(delRes.json()).resolves.toMatchObject({
+        code: "SUPER_ADMIN_REQUIRED",
+      });
+      expect(mockDb.delete).not.toHaveBeenCalled();
+    }
+  });
+
+  it("downgrading group app role revokes non-overridden members and reports failedRevocationCount on rejection", async () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    mockGetVerifiedSession.mockResolvedValueOnce(
+      makeSessionResult({ userId: "adm-1", systemRole: "admin" }),
+    );
+    mockDb.select
+      .mockReturnValueOnce(
+        makeSelectChain([
+          {
+            id: "app-1",
+            audience: "internal_only",
+            status: "active",
+            availableRoles: ["admin", "member"],
+            defaultRole: "member",
+          },
+        ]),
+      )
+      .mockReturnValueOnce(
+        makeSelectChain([
+          { id: "g-ops", slug: "ops", name: "Ops", groupType: "internal" },
+        ]),
+      )
+      .mockReturnValueOnce(
+        makeSelectChain([
+          { userId: "u-1", systemRole: "user" },
+          { userId: "u-2", systemRole: "user" },
+          { userId: "u-override", systemRole: "user" },
+        ]),
+      )
+      .mockReturnValueOnce(makeSelectChain([{ id: "aga-1", role: "admin" }]))
+      .mockReturnValueOnce(makeSelectChain([{ userId: "u-override" }]));
+
+    mockDb.insert.mockReturnValueOnce(
+      makeMutationChain([
+        { id: "aga-1", appId: "app-1", groupId: "g-ops", role: "member" },
+      ]),
+    );
+    mockRevokeUserAppAccess
+      .mockResolvedValueOnce({ revokedTokens: 1, logoutDelivery: null, logoutDeliveries: [] })
+      .mockRejectedValueOnce(new Error("backchannel boom"));
+
+    const res = await postAccess(
+      makeJsonRequest(`${APP_URL}/api/admin/access`, "POST", {
+        targetType: "group",
+        appId: "app-1",
+        groupId: "g-ops",
+        role: "member",
+      }),
+    );
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as {
+      revokedUsers: string[];
+      failedRevocationCount: number;
+    };
+    expect(json.revokedUsers).toEqual(["u-1"]);
+    expect(json.failedRevocationCount).toBe(1);
+    expect(mockRevokeUserAppAccess).toHaveBeenCalledTimes(2);
+    expect(mockRevokeUserCompletely).not.toHaveBeenCalled();
+    expect(errSpy).toHaveBeenCalledWith(
+      expect.stringContaining("admin-access-group-downgraded"),
+      { errorName: "Error" },
+    );
+    expect(mockWriteAuditLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        eventType: "admin.access.group_updated",
+        metadata: expect.objectContaining({
+          revokedUserCount: 1,
+          failedRevocationCount: 1,
+        }),
+      }),
+    );
+    errSpy.mockRestore();
+  });
+
+  it("DELETE /api/admin/access for group revokes all members without calling revokeUserCompletely", async () => {
+    mockGetVerifiedSession.mockResolvedValueOnce(
+      makeSessionResult({ userId: "sa-1", systemRole: "super_admin" }),
+    );
+    mockDb.select
+      .mockReturnValueOnce(
+        makeSelectChain([
+          { id: "app-1", audience: "internal_only", status: "active" },
+        ]),
+      )
+      .mockReturnValueOnce(makeSelectChain([{ id: "g-1", slug: "ops" }]))
+      .mockReturnValueOnce(
+        makeSelectChain([
+          { userId: "u-1", systemRole: "user" },
+          { userId: "sa-1", systemRole: "super_admin" },
+        ]),
+      );
+    mockDb.delete.mockReturnValueOnce(
+      makeMutationChain([{ id: "aga-1", appId: "app-1", groupId: "g-1" }]),
+    );
+
+    const res = await deleteAccess(
+      makeJsonRequest(`${APP_URL}/api/admin/access`, "DELETE", {
+        targetType: "group",
+        appId: "app-1",
+        groupId: "g-1",
+      }),
+    );
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as { revokedUsers: string[] };
+    expect(json.revokedUsers).toEqual(["u-1", "sa-1"]);
+    expect(mockRevokeUserAppAccess).toHaveBeenCalledTimes(2);
+    expect(mockRevokeUserCompletely).not.toHaveBeenCalled();
+  });
+
+  it("acquires advisory lock before counting active super_admins on suspend and demotion", async () => {
+    mockGetVerifiedSession.mockResolvedValueOnce(
+      makeSessionResult({ userId: "sa-1", systemRole: "super_admin" }),
+    );
+    mockDb.select
+      .mockReturnValueOnce(
+        makeSelectChain([
+          {
+            id: "sa-1",
+            name: "Root",
+            email: "root@example.test",
+            userType: "internal",
+            systemRole: "super_admin",
+            status: "active",
+            twoFactorEnabled: true,
+          },
+        ]),
+      )
+      .mockReturnValueOnce(makeSelectChain([{ id: "sa-1" }]));
+
+    const suspendRes = await patchUser(
+      makeJsonRequest(`${APP_URL}/api/admin/users/sa-1`, "PATCH", {
+        action: "suspend",
+      }),
+      { params: Promise.resolve({ id: "sa-1" }) },
+    );
+    expect(suspendRes.status).toBe(409);
+    expect(mockDb.execute).toHaveBeenCalledTimes(1);
+
+    mockGetVerifiedSession.mockResolvedValueOnce(
+      makeSessionResult({ userId: "sa-1", systemRole: "super_admin" }),
+    );
+    mockDb.select
+      .mockReturnValueOnce(
+        makeSelectChain([
+          {
+            id: "sa-1",
+            name: "Root",
+            email: "root@example.test",
+            userType: "internal",
+            systemRole: "super_admin",
+            status: "active",
+            twoFactorEnabled: true,
+          },
+        ]),
+      )
+      .mockReturnValueOnce(makeSelectChain([{ id: "sa-1" }]));
+
+    const demoteRes = await patchUser(
+      makeJsonRequest(`${APP_URL}/api/admin/users/sa-1`, "PATCH", {
+        systemRole: "admin",
+      }),
+      { params: Promise.resolve({ id: "sa-1" }) },
+    );
+    expect(demoteRes.status).toBe(409);
+    expect(mockDb.execute).toHaveBeenCalledTimes(2);
+  });
+
+  it("converting internal user to external revokes external_allowed apps from removed internal groups and active internal_only apps only", async () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    mockGetVerifiedSession.mockResolvedValueOnce(
+      makeSessionResult({ userId: "adm-1", systemRole: "admin" }),
+    );
+    mockDb.select
+      .mockReturnValueOnce(
+        makeSelectChain([
+          {
+            id: "u-1",
+            name: "Switching User",
+            email: "switch@example.test",
+            userType: "internal",
+            systemRole: "user",
+            status: "active",
+            twoFactorEnabled: true,
+          },
+        ]),
+      )
+      .mockReturnValueOnce(makeSelectChain([{ id: "g-staff" }]))
+      .mockReturnValueOnce(makeSelectChain([{ appId: "app-ext-via-int-group" }]))
+      .mockReturnValueOnce(
+        makeSelectChain([{ id: "app-int-assigned" }, { id: "app-int-unrelated" }]),
+      )
+      .mockReturnValueOnce(makeSelectChain([{ appId: "app-int-assigned" }]))
+      .mockReturnValueOnce(makeSelectChain([{ appId: "app-int-assigned" }]));
+
+    mockDb.delete
+      .mockReturnValueOnce(makeMutationChain([]))
+      .mockReturnValueOnce(makeMutationChain([]));
+    mockDb.update.mockReturnValueOnce(
+      makeMutationChain([
+        {
+          id: "u-1",
+          name: "Switching User",
+          email: "switch@example.test",
+          userType: "external",
+          systemRole: "user",
+          status: "active",
+          twoFactorEnabled: true,
+        },
+      ]),
+    );
+    mockRevokeUserAppAccess
+      .mockResolvedValueOnce({ revokedTokens: 1, logoutDelivery: null, logoutDeliveries: [] })
+      .mockRejectedValueOnce(new Error("timeout"));
+
+    const res = await patchUser(
+      makeJsonRequest(`${APP_URL}/api/admin/users/u-1`, "PATCH", {
+        userType: "external",
+      }),
+      { params: Promise.resolve({ id: "u-1" }) },
+    );
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as { failedRevocationCount: number };
+    expect(json.failedRevocationCount).toBe(1);
+
+    const revokedAppIds = mockRevokeUserAppAccess.mock.calls.map(
+      (call) => (call[0] as { appId: string }).appId,
+    );
+    expect(revokedAppIds).toEqual(
+      expect.arrayContaining(["app-ext-via-int-group", "app-int-assigned"]),
+    );
+    expect(revokedAppIds).not.toContain("app-int-unrelated");
+    expect(mockWriteAuditLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        eventType: "admin.user.updated",
+        metadata: expect.objectContaining({
+          revokedInternalAppCount: 1,
+          failedRevocationCount: 1,
+        }),
+      }),
+    );
+    errSpy.mockRestore();
+  });
+
+  it("DELETE /api/admin/groups/[id] blocks regular admin on privileged group and revokes affected pairs", async () => {
+    mockGetVerifiedSession.mockResolvedValueOnce(
+      makeSessionResult({ userId: "adm-1", systemRole: "admin" }),
+    );
+    mockDb.select
+      .mockReturnValueOnce(makeSelectChain([{ id: "g-priv", slug: "priv" }]))
+      .mockReturnValueOnce(
+        makeSelectChain([{ userId: "sa-1", systemRole: "super_admin" }]),
+      )
+      .mockReturnValueOnce(makeSelectChain([{ appId: "app-1" }]));
+
+    const blockedRes = await deleteGroup(
+      makeJsonRequest(`${APP_URL}/api/admin/groups/g-priv`, "DELETE"),
+      { params: Promise.resolve({ id: "g-priv" }) },
+    );
+    expect(blockedRes.status).toBe(403);
+    expect(mockDb.delete).not.toHaveBeenCalled();
+
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    mockGetVerifiedSession.mockResolvedValueOnce(
+      makeSessionResult({ userId: "adm-1", systemRole: "admin" }),
+    );
+    mockDb.select
+      .mockReturnValueOnce(makeSelectChain([{ id: "g-ops", slug: "ops" }]))
+      .mockReturnValueOnce(
+        makeSelectChain([
+          { userId: "u-1", systemRole: "user" },
+          { userId: "u-2", systemRole: "user" },
+        ]),
+      )
+      .mockReturnValueOnce(makeSelectChain([{ appId: "app-1" }]));
+    mockDb.delete.mockReturnValueOnce(makeMutationChain([{ id: "g-ops" }]));
+    mockRevokeUserAppAccess
+      .mockResolvedValueOnce({ revokedTokens: 1, logoutDelivery: null, logoutDeliveries: [] })
+      .mockRejectedValueOnce(new Error("boom"));
+
+    const okRes = await deleteGroup(
+      makeJsonRequest(`${APP_URL}/api/admin/groups/g-ops`, "DELETE"),
+      { params: Promise.resolve({ id: "g-ops" }) },
+    );
+    expect(okRes.status).toBe(200);
+    const json = (await okRes.json()) as {
+      revokedPairs: number;
+      failedRevocationCount: number;
+    };
+    expect(json.revokedPairs).toBe(1);
+    expect(json.failedRevocationCount).toBe(1);
+    expect(mockRevokeUserCompletely).not.toHaveBeenCalled();
+    errSpy.mockRestore();
+  });
+
+  it("POST / DELETE /api/admin/invites/[id] enforces RBAC, status checks, token rotation, and fallback", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    // Regular admin blocked from resending/revoking privileged invite
+    for (const call of [
+      () =>
+        resendInviteById(
+          makeJsonRequest(`${APP_URL}/api/admin/invites/inv-priv`, "POST"),
+          { params: Promise.resolve({ id: "inv-priv" }) },
+        ),
+      () =>
+        deleteInviteById(
+          makeJsonRequest(`${APP_URL}/api/admin/invites/inv-priv`, "DELETE"),
+          { params: Promise.resolve({ id: "inv-priv" }) },
+        ),
+    ]) {
+      mockGetVerifiedSession.mockResolvedValueOnce(
+        makeSessionResult({ userId: "adm-1", systemRole: "admin" }),
+      );
+      mockDb.select.mockReturnValueOnce(
+        makeSelectChain([
+          {
+            id: "inv-priv",
+            email: "priv@example.test",
+            name: "Priv",
+            userType: "internal",
+            systemRole: "admin",
+            acceptedAt: null,
+            revokedAt: null,
+          },
+        ]),
+      );
+      const res = await call();
+      expect(res.status).toBe(403);
+    }
+
+    // 409 on accepted invite, 410 on revoked invite
+    mockGetVerifiedSession.mockResolvedValueOnce(
+      makeSessionResult({ userId: "adm-1", systemRole: "admin" }),
+    );
+    mockDb.select.mockReturnValueOnce(
+      makeSelectChain([
+        {
+          id: "inv-acc",
+          email: "acc@example.test",
+          name: "Acc",
+          userType: "internal",
+          systemRole: "user",
+          acceptedAt: new Date(),
+          revokedAt: null,
+        },
+      ]),
+    );
+    expect(
+      (
+        await resendInviteById(
+          makeJsonRequest(`${APP_URL}/api/admin/invites/inv-acc`, "POST"),
+          { params: Promise.resolve({ id: "inv-acc" }) },
+        )
+      ).status,
+    ).toBe(409);
+
+    mockGetVerifiedSession.mockResolvedValueOnce(
+      makeSessionResult({ userId: "adm-1", systemRole: "admin" }),
+    );
+    mockDb.select.mockReturnValueOnce(
+      makeSelectChain([
+        {
+          id: "inv-rev",
+          email: "rev@example.test",
+          name: "Rev",
+          userType: "internal",
+          systemRole: "user",
+          acceptedAt: null,
+          revokedAt: new Date(),
+        },
+      ]),
+    );
+    expect(
+      (
+        await resendInviteById(
+          makeJsonRequest(`${APP_URL}/api/admin/invites/inv-rev`, "POST"),
+          { params: Promise.resolve({ id: "inv-rev" }) },
+        )
+      ).status,
+    ).toBe(410);
+
+    // Resend rotates token and gracefully returns manual URL on mail error
+    const updateChain = makeMutationChain([
+      { id: "inv-1", expiresAt: new Date("2027-01-02T00:00:00.000Z") },
+    ]);
+    mockGetVerifiedSession.mockResolvedValueOnce(
+      makeSessionResult({ userId: "adm-1", systemRole: "admin" }),
+    );
+    mockDb.select.mockReturnValueOnce(
+      makeSelectChain([
+        {
+          id: "inv-1",
+          email: "new@example.test",
+          name: "New User",
+          userType: "internal",
+          systemRole: "user",
+          acceptedAt: null,
+          revokedAt: null,
+        },
+      ]),
+    );
+    mockDb.update.mockReturnValueOnce(updateChain);
+    mockSendInviteEmail.mockRejectedValueOnce(new Error("SMTP down"));
+
+    const resendRes = await resendInviteById(
+      makeJsonRequest(`${APP_URL}/api/admin/invites/inv-1`, "POST"),
+      { params: Promise.resolve({ id: "inv-1" }) },
+    );
+    expect(resendRes.status).toBe(200);
+    const resendJson = (await resendRes.json()) as {
+      emailSent: boolean;
+      inviteUrl: string;
+    };
+    expect(resendJson.emailSent).toBe(false);
+    expect(resendJson.inviteUrl).toContain(`${APP_URL}/accept-invite?token=`);
+    expect(updateChain.set).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tokenHash: expect.any(String),
+        expiresAt: expect.any(Date),
+      }),
+    );
+
+    // DELETE revokes pending invite and audits invite.revoked
+    mockGetVerifiedSession.mockResolvedValueOnce(
+      makeSessionResult({ userId: "adm-1", systemRole: "admin" }),
+    );
+    mockDb.select.mockReturnValueOnce(
+      makeSelectChain([
+        {
+          id: "inv-1",
+          email: "new@example.test",
+          systemRole: "user",
+          acceptedAt: null,
+          revokedAt: null,
+        },
+      ]),
+    );
+    mockDb.update.mockReturnValueOnce(makeMutationChain([{ id: "inv-1" }]));
+    const delRes = await deleteInviteById(
+      makeJsonRequest(`${APP_URL}/api/admin/invites/inv-1`, "DELETE"),
+      { params: Promise.resolve({ id: "inv-1" }) },
+    );
+    expect(delRes.status).toBe(200);
+    expect(mockWriteAuditLog).toHaveBeenCalledWith(
+      expect.objectContaining({ eventType: "invite.revoked" }),
+    );
+    warnSpy.mockRestore();
+  });
+
+  it("requireAdminPage redirects unauthenticated, suspended, MFA-incomplete, non-admin, and external users properly", async () => {
+    const redirectSentinel = (url: string): never => {
+      throw new Error(`REDIRECT:${url}`);
+    };
+    mockHeaders.mockResolvedValue(new Headers());
+    mockRedirect.mockImplementation(redirectSentinel);
+
+    const cases: Array<{
+      session: ReturnType<typeof makeSessionResult>;
+      minRole?: "admin" | "super_admin";
+      expectedRedirect: string;
+    }> = [
+      {
+        session: makeSessionResult({ state: "unauthenticated" }),
+        expectedRedirect: "/login?next=%2Fadmin%2Fusers",
+      },
+      {
+        session: makeSessionResult({ state: "suspended" }),
+        expectedRedirect: "/access-denied?reason=suspended",
+      },
+      {
+        session: makeSessionResult({ state: "needs_mfa_setup" }),
+        expectedRedirect: "/setup-mfa?next=%2Fadmin%2Fusers",
+      },
+      {
+        session: makeSessionResult({ state: "needs_mfa_verify" }),
+        expectedRedirect: "/login/verify-2fa?next=%2Fadmin%2Fusers",
+      },
+      {
+        session: makeSessionResult({ systemRole: "user", userType: "internal" }),
+        expectedRedirect: "/portal",
+      },
+      {
+        session: makeSessionResult({ systemRole: "admin", userType: "external" }),
+        expectedRedirect: "/portal",
+      },
+      {
+        session: makeSessionResult({ systemRole: "admin", userType: "internal" }),
+        minRole: "super_admin",
+        expectedRedirect: "/portal",
+      },
+    ];
+
+    for (const testCase of cases) {
+      mockGetVerifiedSession.mockResolvedValueOnce(testCase.session);
+      await expect(
+        requireAdminPage(testCase.minRole ?? "admin", "/admin/users"),
+      ).rejects.toThrow(`REDIRECT:${testCase.expectedRedirect}`);
+    }
+
+    mockGetVerifiedSession.mockResolvedValueOnce(
+      makeSessionResult({ systemRole: "admin", userType: "internal" }),
+    );
+    const ctx = await requireAdminPage("admin", "/admin/users");
+    expect(ctx.user.systemRole).toBe("admin");
   });
 });

@@ -29,10 +29,10 @@ const ADMIN_TABS = [
     icon: AppWindow,
   },
   {
-    href: "/admin/audit",
+    href: "/admin/audit-logs",
     label: "Log Audit",
     match: (path: string) =>
-      path === "/admin/audit" || path.startsWith("/admin/audit/"),
+      path === "/admin/audit-logs" || path.startsWith("/admin/audit-logs/"),
     icon: FileText,
   },
 ] as const;

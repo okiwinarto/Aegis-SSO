@@ -9,7 +9,11 @@ import {
 } from "@/lib/access/policy";
 import { noStoreJson, readJsonBody } from "@/lib/account/api-guard";
 import { getRequestMeta, writeAuditLog } from "@/lib/audit";
-import { handleAdminRouteError, requireAdminApi } from "@/lib/auth/admin-guard";
+import {
+  handleAdminRouteError,
+  requireAdminApi,
+  runAppRevocations,
+} from "@/lib/auth/admin-guard";
 import { revokeUserAppAccess } from "@/lib/auth/revocation";
 
 export const dynamic = "force-dynamic";
@@ -165,10 +169,12 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
         .returning({ groupId: groupMembers.groupId, userId: groupMembers.userId });
 
       const revokedApps: string[] = [];
+      let failedRevocationCount = 0;
       if (deleted.length > 0 && affectedApps.length > 0) {
         const uniqueAppIds = [...new Set(affectedApps.map((a) => a.appId))];
-        await Promise.allSettled(
-          uniqueAppIds.map((appId) =>
+        const revocations = await runAppRevocations(
+          uniqueAppIds,
+          (appId) =>
             revokeUserAppAccess({
               userId: targetUser.id,
               appId,
@@ -176,9 +182,10 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
               reason: "group_member_removed",
               reqMeta,
             }),
-          ),
+          "admin-group-member-removed",
         );
-        revokedApps.push(...uniqueAppIds);
+        revokedApps.push(...revocations.succeeded);
+        failedRevocationCount = revocations.failedCount;
       }
 
       await writeAuditLog({
@@ -192,6 +199,7 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
           groupId: group.id,
           slug: group.slug,
           revokedAppCount: revokedApps.length,
+          ...(failedRevocationCount > 0 ? { failedRevocationCount } : {}),
         },
       });
 
@@ -200,6 +208,7 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
         groupId: group.id,
         userId: targetUser.id,
         revokedApps,
+        ...(failedRevocationCount > 0 ? { failedRevocationCount } : {}),
       });
     }
 
@@ -270,7 +279,7 @@ export async function DELETE(request: NextRequest, context: RouteContext) {
 
     if (actor.user.systemRole === "admin") {
       const hasPrivilegedMember = memberRows.some(
-        (row) => row.systemRole !== "user",
+        (row) => row.systemRole !== "user" || row.userId === actor.user.id,
       );
       if (hasPrivilegedMember) {
         return noStoreJson(
@@ -290,23 +299,25 @@ export async function DELETE(request: NextRequest, context: RouteContext) {
     const uniqueUserIds = [...new Set(memberRows.map((m) => m.userId))];
     const uniqueAppIds = [...new Set(appRows.map((a) => a.appId))];
 
-    if (uniqueUserIds.length > 0 && uniqueAppIds.length > 0) {
-      const tasks: Array<Promise<unknown>> = [];
-      for (const userId of uniqueUserIds) {
-        for (const appId of uniqueAppIds) {
-          tasks.push(
-            revokeUserAppAccess({
-              userId,
-              appId,
-              actorUserId: actor.user.id,
-              reason: "group_deleted",
-              reqMeta,
-            }),
-          );
-        }
+    const pairs: Array<{ userId: string; appId: string }> = [];
+    for (const userId of uniqueUserIds) {
+      for (const appId of uniqueAppIds) {
+        pairs.push({ userId, appId });
       }
-      await Promise.allSettled(tasks);
     }
+
+    const revocations = await runAppRevocations(
+      pairs,
+      (pair) =>
+        revokeUserAppAccess({
+          userId: pair.userId,
+          appId: pair.appId,
+          actorUserId: actor.user.id,
+          reason: "group_deleted",
+          reqMeta,
+        }),
+      "admin-group-deleted",
+    );
 
     await writeAuditLog({
       eventType: "admin.group.deleted",
@@ -319,13 +330,20 @@ export async function DELETE(request: NextRequest, context: RouteContext) {
         slug: group.slug,
         affectedUsers: uniqueUserIds.length,
         affectedApps: uniqueAppIds.length,
+        revokedPairs: revocations.succeeded.length,
+        ...(revocations.failedCount > 0
+          ? { failedRevocationCount: revocations.failedCount }
+          : {}),
       },
     });
 
     return noStoreJson({
       ok: true,
       groupId: group.id,
-      revokedPairs: uniqueUserIds.length * uniqueAppIds.length,
+      revokedPairs: revocations.succeeded.length,
+      ...(revocations.failedCount > 0
+        ? { failedRevocationCount: revocations.failedCount }
+        : {}),
     });
   } catch (err) {
     return handleAdminRouteError(err, "admin-group-delete");
