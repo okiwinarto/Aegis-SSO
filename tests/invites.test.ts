@@ -65,7 +65,9 @@ interface FakeStore {
   appUserAssignments: Array<Record<string, unknown>>;
   capturedUpdates: Array<{ set: Record<string, unknown>; sql: string; params: unknown[] }>;
   capturedSelects: Array<{ table: unknown; sql: string; params: unknown[] }>;
+  capturedExecutes: Array<{ sql: string; params: unknown[] }>;
   failNextUserInsertWith?: Error;
+  failNextInviteInsertWith?: Error;
 }
 
 function createStore(): FakeStore {
@@ -79,6 +81,7 @@ function createStore(): FakeStore {
     appUserAssignments: [],
     capturedUpdates: [],
     capturedSelects: [],
+    capturedExecutes: [],
   };
 }
 
@@ -159,6 +162,7 @@ interface FakeExecutor {
       };
     };
   };
+  execute: (query: unknown) => Promise<void>;
   transaction: <T>(fn: (tx: FakeExecutor) => Promise<T>) => Promise<T>;
 }
 
@@ -297,6 +301,11 @@ function createFakeDb(store: FakeStore): FakeExecutor {
               } else if (table === account) {
                 store.accounts.push(...rows);
               } else if (table === userInvites) {
+                if (store.failNextInviteInsertWith) {
+                  const err = store.failNextInviteInsertWith;
+                  store.failNextInviteInsertWith = undefined;
+                  throw err;
+                }
                 const now = new Date();
                 for (const row of rows) {
                   store.invites.push({
@@ -367,6 +376,11 @@ function createFakeDb(store: FakeStore): FakeExecutor {
             };
           },
         };
+      },
+
+      async execute(query: unknown): Promise<void> {
+        const compiled = compileWhere(query);
+        store.capturedExecutes.push(compiled);
       },
 
       async transaction<T>(fn: (tx: FakeExecutor) => Promise<T>): Promise<T> {
@@ -732,6 +746,116 @@ describe("createInvite", () => {
     const auditSerialized = JSON.stringify(writeAuditLog.mock.calls[0]?.[0]);
     expect(auditSerialized).not.toContain(result.rawToken);
   });
+
+  it("serializes concurrent createInvite calls inside a transaction with advisory lock", async () => {
+    const store = createStore();
+    const fixedNow = new Date("2026-12-30T03:00:00.000Z");
+    const writeAuditLog = vi.fn().mockResolvedValue(undefined);
+    const deps = {
+      db: createFakeDb(store) as never,
+      writeAuditLog,
+      now: () => fixedNow,
+    };
+
+    const outcomes = await Promise.allSettled([
+      createInvite(
+        { email: " Race@Client.CO.ID ", name: "Race User", userType: "external" },
+        { userId: "sa-1", systemRole: "super_admin" },
+        undefined,
+        deps,
+      ),
+      createInvite(
+        { email: "race@client.co.id", name: "Race User", userType: "external" },
+        { userId: "sa-1", systemRole: "super_admin" },
+        undefined,
+        deps,
+      ),
+    ]);
+
+    const fulfilled = outcomes.filter((o) => o.status === "fulfilled");
+    const rejected = outcomes.filter((o) => o.status === "rejected");
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0]!.reason).toMatchObject({
+      name: "InviteError",
+      status: 409,
+      code: "INVITE_ALREADY_EXISTS",
+    });
+    expect(store.invites).toHaveLength(1);
+    expect(store.capturedExecutes[0]!.sql.toLowerCase()).toContain(
+      "pg_advisory_xact_lock(hashtext(",
+    );
+    expect(store.capturedExecutes[0]!.params).toEqual(["user_invite:race@client.co.id"]);
+  });
+
+  it("maps 23505 on createInvite by constraint name instead of always blaming duplicate email", async () => {
+    const store = createStore();
+    const deps = {
+      db: createFakeDb(store) as never,
+      writeAuditLog: vi.fn().mockResolvedValue(undefined),
+    };
+
+    store.failNextInviteInsertWith = Object.assign(new Error("unique violation"), {
+      cause: { code: "23505", constraint: "user_invites_token_hash_unique" },
+    });
+    await expect(
+      createInvite(
+        { email: "token@example.com", name: "Token User", userType: "internal" },
+        { userId: "sa-1", systemRole: "super_admin" },
+        undefined,
+        deps,
+      ),
+    ).rejects.toMatchObject({
+      name: "InviteError",
+      status: 409,
+      code: "INVITE_TOKEN_COLLISION",
+    });
+
+    store.failNextInviteInsertWith = Object.assign(new Error("unique violation"), {
+      cause: { code: "23505", constraint: "user_invites_pkey" },
+    });
+    await expect(
+      createInvite(
+        { email: "id@example.com", name: "ID User", userType: "internal" },
+        { userId: "sa-1", systemRole: "super_admin" },
+        undefined,
+        deps,
+      ),
+    ).rejects.toMatchObject({
+      name: "InviteError",
+      status: 409,
+      code: "INVITE_ID_COLLISION",
+    });
+
+    const unknownPgErr = Object.assign(new Error("unexpected unique violation"), {
+      cause: { code: "23505", constraint: "other_unknown_constraint" },
+    });
+    store.failNextInviteInsertWith = unknownPgErr;
+    await expect(
+      createInvite(
+        { email: "unknown@example.com", name: "Unknown User", userType: "internal" },
+        { userId: "sa-1", systemRole: "super_admin" },
+        undefined,
+        deps,
+      ),
+    ).rejects.toBe(unknownPgErr);
+
+    store.failNextInviteInsertWith = Object.assign(new Error("email unique violation"), {
+      cause: { code: "23505", constraint: "user_invites_active_email_unique" },
+    });
+    await expect(
+      createInvite(
+        { email: "email@example.com", name: "Email User", userType: "internal" },
+        { userId: "sa-1", systemRole: "super_admin" },
+        undefined,
+        deps,
+      ),
+    ).rejects.toMatchObject({
+      name: "InviteError",
+      status: 409,
+      code: "INVITE_ALREADY_EXISTS",
+    });
+  });
 });
 
 describe("verifyInviteToken", () => {
@@ -796,6 +920,19 @@ describe("acceptInvite", () => {
     await expect(
       acceptInvite("any-token", { name: "Budi", password: "short-pass!" }, undefined, deps),
     ).rejects.toMatchObject({ name: "InviteError", status: 400, code: "WEAK_PASSWORD" });
+    expect(store.capturedUpdates).toHaveLength(0);
+  });
+
+  it("rejects passwords longer than 128 characters with InviteError 400 PASSWORD_TOO_LONG", async () => {
+    const store = createStore();
+    const deps = {
+      db: createFakeDb(store) as never,
+      writeAuditLog: vi.fn().mockResolvedValue(undefined),
+    };
+
+    await expect(
+      acceptInvite("any-token", { name: "Budi", password: "a".repeat(129) }, undefined, deps),
+    ).rejects.toMatchObject({ name: "InviteError", status: 400, code: "PASSWORD_TOO_LONG" });
     expect(store.capturedUpdates).toHaveLength(0);
   });
 
@@ -1175,6 +1312,30 @@ describe("seedInitialSuperAdmin", () => {
         writeAuditLog: vi.fn().mockResolvedValue(undefined),
       }),
     ).rejects.toThrow(/12/);
+    expect(store.users).toHaveLength(0);
+  });
+
+  it("rejects password longer than 128 characters without echoing password", async () => {
+    const store = createStore();
+    const tooLong = "x".repeat(129);
+
+    let thrownMessage = "";
+    try {
+      await seedInitialSuperAdmin({
+        env: {
+          SEED_ADMIN_EMAIL: "owner@example.com",
+          SEED_ADMIN_NAME: "Oki",
+          SEED_ADMIN_PASSWORD: tooLong,
+        },
+        db: createFakeDb(store) as never,
+        writeAuditLog: vi.fn().mockResolvedValue(undefined),
+      });
+    } catch (err) {
+      thrownMessage = err instanceof Error ? err.message : String(err);
+    }
+
+    expect(thrownMessage).toMatch(/128/);
+    expect(thrownMessage).not.toContain(tooLong);
     expect(store.users).toHaveLength(0);
   });
 

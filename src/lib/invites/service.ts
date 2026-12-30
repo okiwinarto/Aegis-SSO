@@ -23,6 +23,7 @@ import { writeAuditLog as defaultWriteAuditLog } from "@/lib/audit";
 import { getEnv } from "@/lib/env";
 
 export const MIN_PASSWORD_LENGTH = 12;
+export const MAX_PASSWORD_LENGTH = 128;
 export const INVITE_TTL_HOURS = 72;
 const INVITE_TOKEN_BYTES = 32;
 const MAX_NAME_LENGTH = 120;
@@ -104,20 +105,30 @@ export function hashInviteToken(rawToken: string): string {
   return crypto.createHash("sha256").update(rawToken, "utf8").digest("hex");
 }
 
-function getPgErrorCode(err: unknown): string | undefined {
+function getPgErrorInfo(err: unknown): { code?: string; constraint?: string } {
   if (!err || typeof err !== "object") {
-    return undefined;
+    return {};
   }
-  if ("code" in err && typeof err.code === "string") {
-    return err.code;
-  }
-  if ("cause" in err && err.cause && typeof err.cause === "object") {
-    const cause = err.cause as { code?: unknown };
-    if (typeof cause.code === "string") {
-      return cause.code;
-    }
-  }
-  return undefined;
+  const top = err as { code?: unknown; constraint?: unknown; cause?: unknown };
+  const cause =
+    top.cause && typeof top.cause === "object"
+      ? (top.cause as { code?: unknown; constraint?: unknown })
+      : undefined;
+
+  const code =
+    typeof top.code === "string"
+      ? top.code
+      : typeof cause?.code === "string"
+        ? cause.code
+        : undefined;
+  const constraint =
+    typeof top.constraint === "string"
+      ? top.constraint
+      : typeof cause?.constraint === "string"
+        ? cause.constraint
+        : undefined;
+
+  return { code, constraint };
 }
 
 function validateAndNormalizeName(rawName: string): string {
@@ -243,41 +254,6 @@ export async function createInvite(
     }
   }
 
-  const [existingUser] = await database
-    .select({ id: user.id })
-    .from(user)
-    .where(sql`lower(trim(${user.email})) = ${normalizedEmail}`)
-    .limit(1);
-
-  if (existingUser) {
-    throw new InviteError(
-      "A user with this email already exists.",
-      409,
-      "USER_ALREADY_EXISTS",
-    );
-  }
-
-  const [existingInvite] = await database
-    .select({ id: userInvites.id })
-    .from(userInvites)
-    .where(
-      and(
-        sql`lower(trim(${userInvites.email})) = ${normalizedEmail}`,
-        isNull(userInvites.acceptedAt),
-        isNull(userInvites.revokedAt),
-        gt(userInvites.expiresAt, now),
-      ),
-    )
-    .limit(1);
-
-  if (existingInvite) {
-    throw new InviteError(
-      "An active pending invite already exists for this email.",
-      409,
-      "INVITE_ALREADY_EXISTS",
-    );
-  }
-
   const appUrl = getEnv().APP_URL;
   const rawToken = crypto.randomBytes(INVITE_TOKEN_BYTES).toString("base64url");
   const tokenHash = hashInviteToken(rawToken);
@@ -285,25 +261,85 @@ export async function createInvite(
   const expiresAt = new Date(now.getTime() + INVITE_TTL_HOURS * 60 * 60 * 1000);
 
   try {
-    await database.insert(userInvites).values({
-      id: inviteId,
-      email: normalizedEmail,
-      name: normalizedName,
-      userType: input.userType,
-      systemRole,
-      tokenHash,
-      presetGroupIds,
-      presetAppRoles,
-      invitedBy: actor.userId,
-      expiresAt,
+    await database.transaction(async (tx) => {
+      if (typeof tx.execute === "function") {
+        await tx.execute(
+          sql`select pg_advisory_xact_lock(hashtext(${`user_invite:${normalizedEmail}`}))`,
+        );
+      }
+
+      const [existingUser] = await tx
+        .select({ id: user.id })
+        .from(user)
+        .where(sql`lower(trim(${user.email})) = ${normalizedEmail}`)
+        .limit(1);
+
+      if (existingUser) {
+        throw new InviteError(
+          "A user with this email already exists.",
+          409,
+          "USER_ALREADY_EXISTS",
+        );
+      }
+
+      const [existingInvite] = await tx
+        .select({ id: userInvites.id })
+        .from(userInvites)
+        .where(
+          and(
+            sql`lower(trim(${userInvites.email})) = ${normalizedEmail}`,
+            isNull(userInvites.acceptedAt),
+            isNull(userInvites.revokedAt),
+            gt(userInvites.expiresAt, now),
+          ),
+        )
+        .limit(1);
+
+      if (existingInvite) {
+        throw new InviteError(
+          "An active pending invite already exists for this email.",
+          409,
+          "INVITE_ALREADY_EXISTS",
+        );
+      }
+
+      await tx.insert(userInvites).values({
+        id: inviteId,
+        email: normalizedEmail,
+        name: normalizedName,
+        userType: input.userType,
+        systemRole,
+        tokenHash,
+        presetGroupIds,
+        presetAppRoles,
+        invitedBy: actor.userId,
+        expiresAt,
+      });
     });
   } catch (err) {
-    if (getPgErrorCode(err) === "23505") {
-      throw new InviteError(
-        "An active pending invite already exists for this email.",
-        409,
-        "INVITE_ALREADY_EXISTS",
-      );
+    const { code, constraint } = getPgErrorInfo(err);
+    if (code === "23505") {
+      if (constraint === "user_invites_token_hash_unique") {
+        throw new InviteError(
+          "Invite token collision occurred. Please retry.",
+          409,
+          "INVITE_TOKEN_COLLISION",
+        );
+      }
+      if (constraint === "user_invites_pkey") {
+        throw new InviteError(
+          "Invite identifier collision occurred. Please retry.",
+          409,
+          "INVITE_ID_COLLISION",
+        );
+      }
+      if (constraint && constraint.includes("email")) {
+        throw new InviteError(
+          "An active pending invite already exists for this email.",
+          409,
+          "INVITE_ALREADY_EXISTS",
+        );
+      }
     }
     throw err;
   }
@@ -396,6 +432,14 @@ export async function acceptInvite(
       `Password must be at least ${MIN_PASSWORD_LENGTH} characters long.`,
       400,
       "WEAK_PASSWORD",
+    );
+  }
+
+  if (input.password.length > MAX_PASSWORD_LENGTH) {
+    throw new InviteError(
+      `Password must be at most ${MAX_PASSWORD_LENGTH} characters long.`,
+      400,
+      "PASSWORD_TOO_LONG",
     );
   }
 
@@ -597,7 +641,7 @@ export async function acceptInvite(
       };
     });
   } catch (err) {
-    if (getPgErrorCode(err) === "23505") {
+    if (getPgErrorInfo(err).code === "23505") {
       throw new InviteError(
         "A user with this email already exists.",
         409,

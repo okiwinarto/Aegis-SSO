@@ -8,7 +8,11 @@ import { z } from "zod";
 import { db as defaultDb, pool, type Database } from "@/db";
 import { account, user } from "@/db/schema";
 import { writeAuditLog as defaultWriteAuditLog } from "@/lib/audit";
-import { MIN_PASSWORD_LENGTH, normalizeEmail } from "@/lib/invites/service";
+import {
+  MAX_PASSWORD_LENGTH,
+  MIN_PASSWORD_LENGTH,
+  normalizeEmail,
+} from "@/lib/invites/service";
 
 const emailSchema = z.email();
 
@@ -61,6 +65,11 @@ export async function seedInitialSuperAdmin(
   if (password.length < MIN_PASSWORD_LENGTH) {
     throw new Error(
       `SEED_ADMIN_PASSWORD must be at least ${MIN_PASSWORD_LENGTH} characters long.`,
+    );
+  }
+  if (password.length > MAX_PASSWORD_LENGTH) {
+    throw new Error(
+      `SEED_ADMIN_PASSWORD must be at most ${MAX_PASSWORD_LENGTH} characters long.`,
     );
   }
 
