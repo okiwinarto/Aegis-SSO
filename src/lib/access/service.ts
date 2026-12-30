@@ -126,7 +126,14 @@ export async function getUserAppAccess(
       })
       .from(groupMembers)
       .innerJoin(groups, eq(groupMembers.groupId, groups.id))
-      .where(eq(groupMembers.userId, userRow.id)),
+      .where(
+        userRow.userType === "external"
+          ? and(
+              eq(groupMembers.userId, userRow.id),
+              eq(groups.groupType, "external"),
+            )
+          : eq(groupMembers.userId, userRow.id),
+      ),
     db
       .select({
         groupId: appGroupAssignments.groupId,
@@ -136,7 +143,13 @@ export async function getUserAppAccess(
       .where(eq(appGroupAssignments.appId, appRow.id)),
   ]);
 
-  const userGroupIds = new Set(userGroupRows.map((g) => g.id));
+  // Defense-in-depth: never let stray internal group rows affect external users
+  const eligibleUserGroupRows =
+    userRow.userType === "external"
+      ? userGroupRows.filter((row) => row.groupType === "external")
+      : userGroupRows;
+
+  const userGroupIds = new Set(eligibleUserGroupRows.map((g) => g.id));
   const matchingGroupAssignments = allAppGroupRows
     .filter((row) => userGroupIds.has(row.groupId))
     .map((row) => ({ role: row.role }));
@@ -151,7 +164,7 @@ export async function getUserAppAccess(
   const scopedGroups = access.allowed
     ? resolveScopedGroups({
         appAudience: appRow.audience,
-        userGroups: userGroupRows,
+        userGroups: eligibleUserGroupRows,
         appAssignedGroupIds: allAppGroupRows.map((row) => row.groupId),
       })
     : [];
@@ -214,13 +227,26 @@ export async function listPortalAppsForUser(
       .from(appUserAssignments)
       .where(eq(appUserAssignments.userId, userRow.id)),
     db
-      .select({ id: groups.id })
+      .select({ id: groups.id, groupType: groups.groupType })
       .from(groupMembers)
       .innerJoin(groups, eq(groupMembers.groupId, groups.id))
-      .where(eq(groupMembers.userId, userRow.id)),
+      .where(
+        userRow.userType === "external"
+          ? and(
+              eq(groupMembers.userId, userRow.id),
+              eq(groups.groupType, "external"),
+            )
+          : eq(groupMembers.userId, userRow.id),
+      ),
   ]);
 
-  const userGroupIds = userGroupRows.map((row) => row.id);
+  // Defense-in-depth: never let stray internal group rows grant roles to external users
+  const eligibleUserGroupRows =
+    userRow.userType === "external"
+      ? userGroupRows.filter((row) => row.groupType === "external")
+      : userGroupRows;
+
+  const userGroupIds = eligibleUserGroupRows.map((row) => row.id);
   const groupAssignRows =
     userGroupIds.length > 0
       ? await db

@@ -589,6 +589,80 @@ describe("assertAdminMutationPrivilege", () => {
       }),
     ).toThrow(PolicyError);
   });
+
+  it("fails closed when regular admin omits required changedFields, targetUserId, or targetCurrentSystemRole", () => {
+    expect(() =>
+      assertAdminMutationPrivilege({
+        actorUserId: "adm-1",
+        actorSystemRole: "admin",
+        action: "update_app",
+      }),
+    ).toThrow(PolicyError);
+
+    expect(() =>
+      assertAdminMutationPrivilege({
+        actorUserId: "adm-1",
+        actorSystemRole: "admin",
+        action: "assign_app_access",
+        targetCurrentSystemRole: "user",
+      }),
+    ).toThrow(PolicyError);
+
+    expect(() =>
+      assertAdminMutationPrivilege({
+        actorUserId: "adm-1",
+        actorSystemRole: "admin",
+        action: "assign_app_access",
+        targetUserId: "u-2",
+      }),
+    ).toThrow(PolicyError);
+
+    for (const action of ["manage_user", "suspend_user", "reset_mfa"] as const) {
+      expect(() =>
+        assertAdminMutationPrivilege({
+          actorUserId: "adm-1",
+          actorSystemRole: "admin",
+          action,
+          targetCurrentSystemRole: "user",
+        }),
+      ).toThrow(PolicyError);
+
+      expect(() =>
+        assertAdminMutationPrivilege({
+          actorUserId: "adm-1",
+          actorSystemRole: "admin",
+          action,
+          targetUserId: "u-2",
+        }),
+      ).toThrow(PolicyError);
+    }
+  });
+
+  it("supports assign_group_access for admins and super_admins without target user fields, while rejecting regular users", () => {
+    expect(() =>
+      assertAdminMutationPrivilege({
+        actorUserId: "adm-1",
+        actorSystemRole: "admin",
+        action: "assign_group_access",
+      }),
+    ).not.toThrow();
+
+    expect(() =>
+      assertAdminMutationPrivilege({
+        actorUserId: "sa-1",
+        actorSystemRole: "super_admin",
+        action: "assign_group_access",
+      }),
+    ).not.toThrow();
+
+    expect(() =>
+      assertAdminMutationPrivilege({
+        actorUserId: "u-1",
+        actorSystemRole: "user",
+        action: "assign_group_access",
+      }),
+    ).toThrow(PolicyError);
+  });
 });
 
 describe("access service", () => {
@@ -771,7 +845,9 @@ describe("access service", () => {
           { appId: "app-archived", accessEffect: "allow", role: "admin" },
         ]),
       )
-      .mockReturnValueOnce(mockSelectChain([{ id: "g-client-admin" }]))
+      .mockReturnValueOnce(
+        mockSelectChain([{ id: "g-client-admin", groupType: "external" }]),
+      )
       .mockReturnValueOnce(
         mockSelectChain([{ appId: "app-maint-admin", role: "admin" }]),
       );
@@ -835,6 +911,137 @@ describe("access service", () => {
     const apps = await listPortalAppsForUser("u-int");
     expect(apps).toHaveLength(1);
     expect(apps[0]?.stackLabel).toBe("Next.js 16");
+    expect(mockDb.select).toHaveBeenCalledTimes(4);
+  });
+
+  it("getUserAppAccess excludes stray internal group memberships for external users (no role grant, no slug leak)", async () => {
+    // Case 1: Only grant is via stray internal group -> denied (not_assigned), empty scopedGroups
+    mockDb.select
+      .mockReturnValueOnce(
+        mockSelectChain([
+          {
+            id: "u-ext",
+            userType: "external",
+            systemRole: "user",
+            status: "active",
+          },
+        ]),
+      )
+      .mockReturnValueOnce(
+        mockSelectChain([
+          {
+            id: "app-ext",
+            audience: "external_allowed",
+            status: "active",
+            availableRoles: ["admin", "member"],
+            defaultRole: "member",
+          },
+        ]),
+      )
+      .mockReturnValueOnce(mockSelectChain([]))
+      .mockReturnValueOnce(
+        mockSelectChain([
+          { id: "g-int-stray", slug: "internal-staff", groupType: "internal" },
+        ]),
+      )
+      .mockReturnValueOnce(
+        mockSelectChain([{ groupId: "g-int-stray", role: "admin" }]),
+      );
+
+    const denied = await getUserAppAccess("u-ext", { appId: "app-ext" });
+    expect(denied.access).toEqual({ allowed: false, reason: "not_assigned" });
+    expect(denied.scopedGroups).toEqual([]);
+
+    // Case 2: Valid external group grant alongside stray internal group -> internal slug excluded
+    mockDb.select
+      .mockReturnValueOnce(
+        mockSelectChain([
+          {
+            id: "u-ext",
+            userType: "external",
+            systemRole: "user",
+            status: "active",
+          },
+        ]),
+      )
+      .mockReturnValueOnce(
+        mockSelectChain([
+          {
+            id: "app-ext",
+            audience: "external_allowed",
+            status: "active",
+            availableRoles: ["admin", "member"],
+            defaultRole: "member",
+          },
+        ]),
+      )
+      .mockReturnValueOnce(mockSelectChain([]))
+      .mockReturnValueOnce(
+        mockSelectChain([
+          { id: "g-int-stray", slug: "internal-staff", groupType: "internal" },
+          { id: "g-ext-ok", slug: "client-acme", groupType: "external" },
+        ]),
+      )
+      .mockReturnValueOnce(
+        mockSelectChain([
+          { groupId: "g-int-stray", role: "admin" },
+          { groupId: "g-ext-ok", role: "member" },
+        ]),
+      );
+
+    const allowed = await getUserAppAccess("u-ext", { appId: "app-ext" });
+    expect(allowed.access).toEqual({
+      allowed: true,
+      role: "member",
+      source: "group",
+    });
+    expect(allowed.scopedGroups).toEqual(["client-acme"]);
+  });
+
+  it("listPortalAppsForUser excludes stray internal group memberships for external users", async () => {
+    mockDb.select
+      .mockReturnValueOnce(
+        mockSelectChain([
+          {
+            id: "u-ext",
+            userType: "external",
+            systemRole: "user",
+            status: "active",
+          },
+        ]),
+      )
+      .mockReturnValueOnce(
+        mockSelectChain([
+          {
+            id: "app-ext",
+            slug: "client-portal",
+            name: "Client Portal",
+            description: null,
+            category: "Client",
+            stackLabel: "Next.js 16",
+            iconText: "CP",
+            iconUrl: null,
+            accentColor: "#0F5132",
+            mode: "sso",
+            audience: "external_allowed",
+            launchUrl: "https://client.example.com",
+            status: "active",
+            availableRoles: ["admin", "member"],
+            defaultRole: "member",
+            sortOrder: 1,
+          },
+        ]),
+      )
+      .mockReturnValueOnce(mockSelectChain([]))
+      .mockReturnValueOnce(
+        mockSelectChain([
+          { id: "g-int-stray", groupType: "internal" },
+        ]),
+      );
+
+    const apps = await listPortalAppsForUser("u-ext");
+    expect(apps).toEqual([]);
+    // Stray internal group filtered out, so group assignment query is skipped
     expect(mockDb.select).toHaveBeenCalledTimes(4);
   });
 

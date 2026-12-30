@@ -102,7 +102,8 @@ export type AdminMutationAction =
   | "archive_sso_app"
   | "update_app"
   | "rotate_client_secret"
-  | "assign_app_access";
+  | "assign_app_access"
+  | "assign_group_access";
 
 export interface AdminPrivilegeInput {
   actorUserId: string;
@@ -306,7 +307,14 @@ export function assertAdminMutationPrivilege(
     );
   }
 
-  if (action === "update_app" && changedFields) {
+  if (action === "update_app") {
+    if (changedFields === undefined) {
+      throw new PolicyError(
+        "changedFields is required when authorizing update_app.",
+        400,
+        "CHANGED_FIELDS_REQUIRED",
+      );
+    }
     const touchesCriticalField = changedFields.some((field) =>
       SECURITY_CRITICAL_OIDC_FIELDS.has(field),
     );
@@ -320,7 +328,21 @@ export function assertAdminMutationPrivilege(
   }
 
   if (action === "assign_app_access") {
-    if (targetUserId && targetUserId === actorUserId) {
+    if (!targetUserId) {
+      throw new PolicyError(
+        "targetUserId is required when authorizing assign_app_access.",
+        400,
+        "TARGET_USER_REQUIRED",
+      );
+    }
+    if (!targetCurrentSystemRole) {
+      throw new PolicyError(
+        "targetCurrentSystemRole is required when authorizing assign_app_access.",
+        400,
+        "TARGET_ROLE_REQUIRED",
+      );
+    }
+    if (targetUserId === actorUserId) {
       throw new PolicyError(
         "Administrators cannot self-assign application access.",
         403,
@@ -339,6 +361,10 @@ export function assertAdminMutationPrivilege(
     }
   }
 
+  if (action === "assign_group_access") {
+    return;
+  }
+
   if (
     action === "create_user" &&
     (targetNewSystemRole === "admin" || targetNewSystemRole === "super_admin")
@@ -355,6 +381,20 @@ export function assertAdminMutationPrivilege(
     action === "suspend_user" ||
     action === "reset_mfa"
   ) {
+    if (!targetUserId) {
+      throw new PolicyError(
+        "targetUserId is required when authorizing user-targeted mutations.",
+        400,
+        "TARGET_USER_REQUIRED",
+      );
+    }
+    if (!targetCurrentSystemRole) {
+      throw new PolicyError(
+        "targetCurrentSystemRole is required when authorizing user-targeted mutations.",
+        400,
+        "TARGET_ROLE_REQUIRED",
+      );
+    }
     if (
       targetCurrentSystemRole === "admin" ||
       targetCurrentSystemRole === "super_admin"
@@ -368,7 +408,7 @@ export function assertAdminMutationPrivilege(
 
     if (
       targetNewSystemRole !== undefined &&
-      targetNewSystemRole !== (targetCurrentSystemRole ?? "user")
+      targetNewSystemRole !== targetCurrentSystemRole
     ) {
       throw new PolicyError(
         "Only a super_admin can change system roles.",
